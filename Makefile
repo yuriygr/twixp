@@ -55,14 +55,14 @@ help:
 # --- Ядро --------------------------------------------------------------
 
 vet-core:
-	$(GO) vet $(CORE_MOD) ./internal/domain/... ./internal/app/... ./internal/infra/...
+	$(GO) vet $(CORE_MOD) ./internal/domain/... ./internal/app/... ./internal/infra/... ./internal/lifecycle/...
 
 # Тесты ядра (domain/app/infra): чистая логика, которую можно проверить
 # без Windows и GOPATH-тулчейна. Пакеты без тестов go test просто
 # пропускает ("no test files"), так что список менять не нужно, когда
 # тесты появляются в новом пакете.
 test:
-	$(GO) test $(CORE_MOD) ./internal/domain/... ./internal/app/... ./internal/infra/...
+	$(GO) test $(CORE_MOD) ./internal/domain/... ./internal/app/... ./internal/infra/... ./internal/lifecycle/...
 
 fmt:
 	@gofmt -l .
@@ -106,13 +106,20 @@ check: deps
 	@mkdir -p $(BIN_DIR)
 	cd $(GOPATH_XP)/src/twixp && \
 	GOPATH=$(GOPATH_XP) GO111MODULE=off GOOS=windows GOARCH=386 \
-		$(GO) build -ldflags="-H windowsgui" -o $(CURDIR)/$(BIN_DIR)/twixp-check.exe .
+		$(GO) build -ldflags="-H windowsgui -s -w" -o $(CURDIR)/$(BIN_DIR)/twixp-check.exe .
 	@echo "check: собралось текущим Go для GOOS=windows/386 — $(BIN_DIR)/twixp-check.exe"
 
 # Финальная сборка — тем самым GO_XP (Go 1.10.8), которым будет
 # собираться реальный XP-бинарник. -H windowsgui обязателен: без него
 # получится консольный субсистемный exe, и Windows откроет чёрное окно
-# консоли позади GUI.
+# консоли позади GUI. -s -w убирает таблицу символов и DWARF-отладочные
+# данные: бинарник меньше примерно на 40% (10,7 → 6,5 МБ), а имена функций
+# и строки в трассировке паники сохраняются (они берутся из pclntab, не из
+# DWARF).
+#
+# Комментарии нельзя вставлять внутрь рецепта между строками, склеенными
+# обратным слэшем: комментарий обрывает команду, и сборка запустится не в
+# том каталоге.
 build: deps
 	@test -f config.go || { \
 		echo "Нет config.go — скопируйте config.go.example в config.go и впишите свой Twitch Client ID."; \
@@ -128,5 +135,5 @@ build: deps
 	@mkdir -p $(BIN_DIR)
 	cd $(GOPATH_XP)/src/twixp && \
 	GOPATH=$(GOPATH_XP) GO111MODULE=off GOOS=windows GOARCH=386 \
-		$(GO_XP) build -ldflags="-H windowsgui" -o $(CURDIR)/$(BIN_DIR)/twixp.exe .
+		$(GO_XP) build -ldflags="-H windowsgui -s -w" -o $(CURDIR)/$(BIN_DIR)/twixp.exe .
 	@echo "Готово: $(BIN_DIR)/twixp.exe"

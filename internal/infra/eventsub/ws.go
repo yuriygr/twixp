@@ -40,6 +40,20 @@ const (
 // оборванным, чем зависнуть в writeFrame навсегда.
 const pongWriteTimeout = 10 * time.Second
 
+// Потолки на размер входящих данных. Длина кадра приходит от сервера в
+// 64-битном поле, и без проверки её значение шло бы прямо в make():
+// повреждённый поток или враждебный прокси заставили бы процесс упасть с
+// паникой (или съесть всю память на слабой машине). Настоящие сообщения
+// EventSub — единицы-десятки килобайт, так что мегабайт с огромным
+// запасом; превышение — это ошибка соединения, после которой Hub
+// штатно переподключается.
+const (
+	// maxFramePayload — потолок на тело одного кадра.
+	maxFramePayload = 1 << 20
+	// maxMessageSize — потолок на сумму фрагментов одного сообщения.
+	maxMessageSize = 1 << 20
+)
+
 // performHandshake выполняет HTTP Upgrade к WebSocket поверх уже
 // открытого соединения (обычно TLS).
 func performHandshake(conn io.Writer, br *bufio.Reader, host, path string) error {
@@ -109,7 +123,18 @@ func readFrame(r *bufio.Reader) (wsFrame, error) {
 		if _, err := io.ReadFull(r, ext); err != nil {
 			return wsFrame{}, err
 		}
-		length = int64(binary.BigEndian.Uint64(ext))
+		// Сравниваем ДО перехода к int64: значение от 2^63 и выше после
+		// преобразования стало бы отрицательным и проскочило бы проверку
+		// сверху.
+		n := binary.BigEndian.Uint64(ext)
+		if n > maxFramePayload {
+			return wsFrame{}, fmt.Errorf("слишком большой фрейм: %d байт (лимит %d)", n, maxFramePayload)
+		}
+		length = int64(n)
+	}
+
+	if length > maxFramePayload {
+		return wsFrame{}, fmt.Errorf("слишком большой фрейм: %d байт (лимит %d)", length, maxFramePayload)
 	}
 
 	payload := make([]byte, length)
@@ -189,10 +214,16 @@ func readMessage(r *bufio.Reader, conn net.Conn) (string, error) {
 			}
 			fragmented = true
 			buf = append(buf, f.payload...)
+			if len(buf) > maxMessageSize {
+				return "", fmt.Errorf("слишком большое сообщение: больше %d байт", maxMessageSize)
+			}
 
 		case opContinuation:
 			if !fragmented {
 				return "", errors.New("continuation-фрейм без начатого сообщения")
+			}
+			if len(buf)+len(f.payload) > maxMessageSize {
+				return "", fmt.Errorf("слишком большое сообщение: больше %d байт", maxMessageSize)
 			}
 			buf = append(buf, f.payload...)
 			if f.fin {

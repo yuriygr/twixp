@@ -7,8 +7,11 @@ import (
 	"image/color"
 	"image/png"
 	"io/ioutil"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -179,5 +182,41 @@ func TestStaleTempFilesRemoved(t *testing.T) {
 	}
 	if _, err := os.Stat(fresh); err != nil {
 		t.Fatal("свежий временный файл (возможно, идёт запись) трогать нельзя")
+	}
+}
+
+func TestHTTPDownloader(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok":
+			w.Write([]byte("12345"))
+		case "/limit":
+			w.Write(bytes.Repeat([]byte("x"), 10))
+		case "/big":
+			w.Write(bytes.Repeat([]byte("x"), 11))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dl := NewHTTPDownloader(srv.Client(), 10)
+
+	if data, err := dl(srv.URL + "/ok"); err != nil || string(data) != "12345" {
+		t.Fatalf("обычный ответ: %q, %v", data, err)
+	}
+	if data, err := dl(srv.URL + "/limit"); err != nil || len(data) != 10 {
+		t.Fatalf("ровно лимит должен проходить: %d байт, %v", len(data), err)
+	}
+	if _, err := dl(srv.URL + "/big"); err == nil || !strings.Contains(err.Error(), "больше 10 байт") {
+		t.Fatalf("больше лимита — ошибка, получили %v", err)
+	}
+	if _, err := dl(srv.URL + "/missing"); err == nil || !strings.Contains(err.Error(), "статус 404") {
+		t.Fatalf("404 — ошибка, получили %v", err)
+	}
+
+	srv.Close()
+	if _, err := dl(srv.URL + "/ok"); err == nil {
+		t.Fatal("недоступный сервер — ошибка")
 	}
 }

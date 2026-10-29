@@ -95,13 +95,13 @@ func (s *sidebar) setSession(session *Session) {
 // перестраивает и модель, и channelOrder. Вызывать после любого
 // изменения состава каналов (добавление, закрытие — не важно, по
 // инициативе пользователя через контекстное меню или извне, см.
-// MainWindow.NotifyChannelClosed).
+// MainWindow.ChannelClosed).
 //
 // Сам вычисляет, какие каналы из предыдущего s.channelOrder пропали, и
 // зовёт onChannelRemoved для каждого — единственное место, которое это
 // делает. Раньше это было обязанностью каждого вызывающего кода
 // отдельно (onDeleteChannelClicked звал onChannelRemoved явно, ДО
-// reload) — и путь закрытия канала извне (NotifyChannelClosed) про
+// reload) — и путь закрытия канала извне (ChannelClosed) про
 // это просто не знал, так что chatPane.forget для него никогда не
 // вызывался: история/бейджи/chatters оставались в памяти, хотя канал
 // пользователю показывался как закрытый. Теперь оба пути ведут себя
@@ -148,6 +148,11 @@ func (s *sidebar) ensureAvatar(channel domain.Channel) {
 	}
 
 	url := channel.AvatarURL
+
+	// Такая картинка уже есть (канал открывали раньше) — сеть не нужна.
+	if s.model.useCachedAvatar(channel.ID, url) {
+		return
+	}
 
 	// Ключ pending включает ссылку: загрузка старой ссылки не должна
 	// мешать запуску загрузки новой.
@@ -500,10 +505,27 @@ type channelListModel struct {
 	walk.TableModelBase
 
 	channels []domain.Channel
-	avatars  map[string]*walk.Bitmap // по Channel.ID; отсутствие в карте = ещё не загружена
-	// avatarURLs — по какой ссылке загружена картинка из avatars (тот
-	// же ключ). Нужна, чтобы заметить смену аватарки у стримера: если
-	// AvatarURL канала стал другим, картинку надо загрузить заново.
+
+	// bitmaps — картинки аватарок по ссылке. Живут всё время работы
+	// приложения и НИКОГДА не освобождаются, а канал только ссылается на
+	// нужную через avatarURLs. Причин две, обе из внутренностей lxn/walk:
+	//
+	//  1. TableView кэширует индекс картинки в своём ImageList по АДРЕСУ
+	//     Go-объекта *walk.Bitmap, не удерживая сам объект. Освободи мы
+	//     объект после удаления канала, сборщик мусора мог бы отдать тот же
+	//     адрес новой картинке, и новый канал показал бы чужую аватарку.
+	//  2. У Bitmap нет финализатора: объект, ставший мусором без Dispose,
+	//     оставляет утёкший GDI-хэндл (а их у процесса на XP ограниченное
+	//     число).
+	//
+	// Память под это ограничена числом разных аватарок за сеанс (картинка
+	// 16×16, около килобайта): повторное добавление канала или возврат
+	// прежней аватарки не создают новых объектов.
+	bitmaps map[string]*walk.Bitmap
+	// avatarURLs — какую ссылку (ключ bitmaps) показывает канал, по
+	// Channel.ID. Отсутствие записи = аватарка ещё не загружена. Заодно
+	// позволяет заметить смену аватарки: если AvatarURL канала стал
+	// другим, картинку надо загрузить заново.
 	avatarURLs map[string]string
 
 	// showAvatars — переключатель из настроек (см. domain.Settings).
@@ -515,7 +537,7 @@ type channelListModel struct {
 
 func newChannelListModel() *channelListModel {
 	return &channelListModel{
-		avatars:     make(map[string]*walk.Bitmap),
+		bitmaps:     make(map[string]*walk.Bitmap),
 		avatarURLs:  make(map[string]string),
 		showAvatars: true,
 	}
@@ -538,7 +560,7 @@ func (m *channelListModel) Image(row int) interface{} {
 	if !m.showAvatars {
 		return nil
 	}
-	if bmp, ok := m.avatars[m.channels[row].ID]; ok {
+	if bmp, ok := m.bitmaps[m.avatarURLs[m.channels[row].ID]]; ok {
 		return bmp
 	}
 	return nil
@@ -572,9 +594,10 @@ func (m *channelListModel) setChannels(channels []domain.Channel) {
 	for _, ch := range channels {
 		live[ch.ID] = true
 	}
-	for id := range m.avatars {
+	// Картинки (bitmaps) не трогаем — см. комментарий у поля; убираем только
+	// привязку закрытого канала к ним.
+	for id := range m.avatarURLs {
 		if !live[id] {
-			delete(m.avatars, id)
 			delete(m.avatarURLs, id)
 		}
 	}
@@ -599,9 +622,34 @@ func (m *channelListModel) avatarURL(channelID string) string {
 	return m.avatarURLs[channelID]
 }
 
+// setAvatar привязывает к каналу только что загруженную картинку по
+// ссылке url. Если такая ссылка уже есть в bitmaps (параллельная загрузка
+// успела раньше), берём существующий объект, а новый, который TableView
+// ещё не видел, освобождаем сразу — безопасно именно поэтому.
 func (m *channelListModel) setAvatar(channelID, url string, bmp *walk.Bitmap) {
-	m.avatars[channelID] = bmp
+	if _, ok := m.bitmaps[url]; ok {
+		bmp.Dispose()
+	} else {
+		m.bitmaps[url] = bmp
+	}
 	m.avatarURLs[channelID] = url
+	m.publishRowOf(channelID)
+}
+
+// useCachedAvatar привязывает к каналу уже загруженную по этой ссылке
+// картинку, если она есть (например, канал закрыли и открыли снова), без
+// сети и без нового GDI-объекта. false — такой картинки ещё нет.
+func (m *channelListModel) useCachedAvatar(channelID, url string) bool {
+	if _, ok := m.bitmaps[url]; !ok {
+		return false
+	}
+	m.avatarURLs[channelID] = url
+	m.publishRowOf(channelID)
+	return true
+}
+
+// publishRowOf просит перерисовать строку канала.
+func (m *channelListModel) publishRowOf(channelID string) {
 	for row, ch := range m.channels {
 		if ch.ID == channelID {
 			m.PublishRowChanged(row)

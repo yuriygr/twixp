@@ -26,6 +26,12 @@ import (
 const (
 	maxHistoryLines  = 500
 	historyTrimBatch = 200
+
+	// maxChattersPerChannel — сколько уникальных авторов помним на канал
+	// для автодополнения "@" (см. domain.ChatterSet). 2000 — с большим
+	// запасом хватает на активный чат, а память на канал остаётся в
+	// пределах сотен килобайт.
+	maxChattersPerChannel = 2000
 )
 
 // chatPane — область чата справа: история сообщений и поле ввода. Не
@@ -170,8 +176,11 @@ type chatPane struct {
 	// не настоящий список зрителей канала (Twitch отдаёт его только
 	// модератору/вещателю через отдельный scope, см. историю
 	// обсуждения), а те, кого мы САМИ уже видели говорящими. Копится с
-	// нуля на каждый запуск приложения, не персистится.
-	chatters map[string]map[string]domain.User
+	// нуля на каждый запуск приложения, не персистится. Размер на канал
+	// ограничен (maxChattersPerChannel): давно молчавшие вытесняются, иначе
+	// в большом чате список рос бы без границы все недели жизни
+	// приложения в трее.
+	chatters map[string]*domain.ChatterSet
 
 	// mentionPopup — всплывающий список подсказок для "@..." (см.
 	// mentionpopup.go). Создаётся один раз в attachMentionPopup, когда
@@ -206,7 +215,7 @@ func newChatPane(status statusReporter, fetchIcon ImageFetcher) *chatPane {
 		badgeURLsInFlight:   make(pendingSet),
 		badgeIcons:          make(map[string]*walk.Bitmap),
 		badgeIconsInFlight:  make(pendingSet),
-		chatters:            make(map[string]map[string]domain.User),
+		chatters:            make(map[string]*domain.ChatterSet),
 		mentionStart:        -1,
 		mentionAutocomplete: true,
 	}
@@ -624,7 +633,7 @@ func (p *chatPane) appendMessage(channelID string, msg domain.ChatMessage) {
 	})
 }
 
-// trackChatter запоminает автора сообщения как "уже писал в этом
+// trackChatter запоминает автора сообщения как "уже писал в этом
 // канале" — источник для автодополнения "@..." (см. matchChatters).
 // По ID автора, а не по логину: ID не меняется, даже если человек
 // сменит ник, а перезаписывать значение при каждом сообщении всё равно
@@ -636,10 +645,10 @@ func (p *chatPane) trackChatter(channelID string, author domain.User) {
 
 	authors, ok := p.chatters[channelID]
 	if !ok {
-		authors = make(map[string]domain.User)
+		authors = domain.NewChatterSet(maxChattersPerChannel)
 		p.chatters[channelID] = authors
 	}
-	authors[author.ID] = author
+	authors.Add(author)
 }
 
 // resolveBadge — коллбэк для chatView.paint: отдаёт уже скачанную
@@ -850,8 +859,8 @@ func (p *chatPane) matchChatters(channel domain.Channel, token string) []domain.
 	broadcaster := domain.User{ID: channel.ID, Login: channel.Name, DisplayName: channel.DisplayName}
 
 	candidates := map[string]domain.User{broadcaster.ID: broadcaster}
-	for id, u := range p.chatters[channel.ID] {
-		candidates[id] = u
+	if authors := p.chatters[channel.ID]; authors != nil {
+		authors.Each(func(u domain.User) { candidates[u.ID] = u })
 	}
 
 	token = strings.ToLower(token)

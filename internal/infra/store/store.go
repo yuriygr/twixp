@@ -82,6 +82,16 @@ var (
 // разделение по приложениям.
 var tokenEntropy = []byte("TwiXP/token/v1")
 
+// NewInMemory создаёт Store без файлов на диске: всё хранится только в
+// памяти процесса и пропадает при выходе. Запасной вариант на случай, когда
+// каталог данных недоступен (нет прав, нет места): приложение остаётся
+// рабочим, просто не помнит токен и настройки между запусками (см.
+// Persistent).
+func NewInMemory() *Store { return &Store{} }
+
+// Persistent сообщает, пишет ли Store на диск (false — хранилище в памяти).
+func (s *Store) Persistent() bool { return s.dir != "" }
+
 // New создаёт Store поверх директории dir (создаётся при первом
 // сохранении, если ещё не существует) и сразу читает существующие
 // данные. Отсутствие файлов — не ошибка, нормальный случай для первого
@@ -256,6 +266,10 @@ func (s *Store) adoptLegacyTokenLocked() error {
 // saveStateLocked пишет state.json целиком. Вызывающий код должен уже
 // держать s.mu — сам лок не берёт.
 func (s *Store) saveStateLocked() error {
+	if !s.Persistent() {
+		return nil
+	}
+
 	if err := os.MkdirAll(s.dir, 0700); err != nil {
 		return err
 	}
@@ -273,6 +287,9 @@ func (s *Store) saveStateLocked() error {
 func (s *Store) saveTokenLocked() error {
 	if s.token == nil {
 		return errors.New("нечего сохранять: токена нет")
+	}
+	if !s.Persistent() {
+		return nil
 	}
 
 	if err := os.MkdirAll(s.dir, 0700); err != nil {
@@ -326,6 +343,9 @@ func (s *Store) ClearToken() error {
 	defer s.mu.Unlock()
 
 	s.token = nil
+	if !s.Persistent() {
+		return nil
+	}
 	if err := os.Remove(s.tokenPath()); err != nil && !os.IsNotExist(err) {
 		return err
 	}

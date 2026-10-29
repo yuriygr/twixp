@@ -18,8 +18,10 @@ import (
 	"image"
 	_ "image/jpeg" // регистрация декодеров для image.Decode ниже
 	_ "image/png"
+	"io"
 	"io/ioutil"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -39,6 +41,35 @@ const (
 
 // Downloader скачивает сырые байты картинки по URL.
 type Downloader func(url string) ([]byte, error)
+
+// NewHTTPDownloader возвращает Downloader поверх HTTP-клиента: GET по
+// адресу, успехом считается только статус 200. Размер ответа ограничен
+// maxBytes — чтобы неожиданно огромный ответ не съел память на слабой
+// машине (настоящие аватарки и иконки на порядки меньше).
+func NewHTTPDownloader(client *http.Client, maxBytes int64) Downloader {
+	return func(url string) ([]byte, error) {
+		resp, err := client.Get(url)
+		if err != nil {
+			return nil, fmt.Errorf("скачать: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("скачать: статус %d", resp.StatusCode)
+		}
+
+		// Читаем на байт больше лимита: так отличаем "ровно лимит" от
+		// "обрезано лимитом".
+		data, err := ioutil.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("скачать: %v", err)
+		}
+		if int64(len(data)) > maxBytes {
+			return nil, fmt.Errorf("скачать: картинка больше %d байт", maxBytes)
+		}
+		return data, nil
+	}
+}
 
 // Cache — дисковый кэш. Безопасен для параллельного использования.
 type Cache struct {

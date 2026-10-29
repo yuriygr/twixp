@@ -535,6 +535,30 @@ func (h *Hub) loadInitialModes(state *channelState) {
 	sendModesLocked(state, modes)
 }
 
+// Пауза между попытками переподключения: 5 с, затем вдвое дольше после
+// каждой неудачи, но не больше минуты. Фиксированные пять секунд вечно
+// означали бы, что при долгом отказе сервера (или, скажем, отозванном
+// токене) клиент без конца долбится в сеть, будит процессор и забивает
+// журнал; с ростом паузы нагрузка и шум падают, а восстановление после
+// короткого обрыва по-прежнему быстрое.
+const (
+	reconnectBaseDelay = 5 * time.Second
+	reconnectMaxDelay  = 60 * time.Second
+)
+
+// reconnectDelay — пауза перед следующей попыткой после attempt
+// неудачных подряд (0 — после первой неудачи).
+func reconnectDelay(attempt int) time.Duration {
+	d := reconnectBaseDelay
+	for i := 0; i < attempt && d < reconnectMaxDelay; i++ {
+		d *= 2
+	}
+	if d > reconnectMaxDelay {
+		d = reconnectMaxDelay
+	}
+	return d
+}
+
 func (h *Hub) handleDisconnect() {
 	h.mu.Lock()
 	h.conn = nil
@@ -549,12 +573,16 @@ func (h *Hub) handleDisconnect() {
 	// Аварийный обрыв — в отличие от штатного session_reconnect,
 	// подписки его не переживают. Переподключаемся и пересоздаём
 	// подписки на все каналы, которые были активны.
-	for {
-		if err := h.ensureConnected(); err == nil {
+	for attempt := 0; ; attempt++ {
+		err := h.ensureConnected()
+		if err == nil {
 			h.resubscribeAll()
 			return
 		}
-		time.Sleep(5 * time.Second)
+
+		delay := reconnectDelay(attempt)
+		log.Printf("переподключение к EventSub не удалось (попытка %d): %v; повтор через %v", attempt+1, err, delay)
+		time.Sleep(delay)
 	}
 }
 

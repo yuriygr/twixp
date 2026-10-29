@@ -181,17 +181,29 @@ func (s *AuthService) tryReuseLocked() (domain.Token, bool) {
 	}
 
 	if err == nil && token.RefreshToken != "" && s.refresher != nil {
-		if refreshed, refreshErr := s.refresher.Refresh(token.RefreshToken); refreshErr == nil {
-			if saveErr := s.store.Save(refreshed); saveErr == nil {
-				s.invalidAccessToken = ""
-				return refreshed, true
-			}
-			// Сохранить не удалось — не считаем это тихим успехом:
-			// в следующий раз пришлось бы обновляться заново тем же
-			// (уже использованным) refresh token'ом, а он одноразовый.
-			// Дальше по цепочке решит сам вызывающий (EnsureAuthenticated
-			// пойдёт в AuthFlow, TryReuse вернёт ErrNoReusableToken).
+		refreshed, refreshErr := s.refresher.Refresh(token.RefreshToken)
+		if refreshErr != nil {
+			// Не молчим: иначе пользователь видел бы просто страницу
+			// входа, а в логе не было бы ни слова почему (отозван ли
+			// refresh token, нет ли сети).
+			log.Println("обновить токен:", refreshErr)
+			return domain.Token{}, false
 		}
+
+		// Refresh token у Twitch одноразовый: старый уже недействителен,
+		// а refreshed — единственный действующий токен. Поэтому даже если
+		// сохранить его на диск не удалось, выбрасывать его нельзя: вернув
+		// "токена нет", мы заставили бы пользователя проходить вход
+		// заново при том, что работающий токен у нас на руках. Контракт
+		// TokenStore.Save — после вызова токен виден в Load, даже когда
+		// запись на диск не удалась, — как раз для этого (в рамках сессии
+		// всё работает; после перезапуска, если диск так и не заработал,
+		// придётся войти заново — неудобно, но не потеря данных).
+		if saveErr := s.store.Save(refreshed); saveErr != nil {
+			log.Println("сохранить обновлённый токен (работаем с ним в памяти):", saveErr)
+		}
+		s.invalidAccessToken = ""
+		return refreshed, true
 	}
 
 	return domain.Token{}, false

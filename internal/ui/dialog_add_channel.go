@@ -1,16 +1,8 @@
 //go:build windows
 // +build windows
 
-// Диалог добавления канала — модальный, открывается кликом по кнопке в
-// сайдбаре (см. sidebar.go, onAddChannelClicked).
-//
-// В отличие от входа (см. signinpage.go, там от диалога отказались)
-// модальность здесь — то, что нужно, без всяких оговорок: это разовое,
-// инициированное самим пользователем действие уже ПОСЛЕ того, как
-// основное окно точно видно и с ним уже взаимодействовали (кнопку же
-// как-то нажали) — риск "окно съехало за экран, а диалог блокирует его
-// подвинуть", из-за которого страница заменила диалог на входе, тут
-// попросту неприменим: до этой кнопки ещё надо было дотянуться.
+// Диалог добавления канала — модальный, открывается кнопкой в сайдбаре
+// (см. sidebar.go, onAddChannelClicked).
 package ui
 
 import (
@@ -54,17 +46,16 @@ func showAddChannelDialog(owner *walk.MainWindow, d addChannelDialogData) ([]str
 		statusLabel *walk.Label
 		listBox     *walk.ListBox
 		addBtn      *walk.PushButton
-		cancelBtn   *walk.PushButton // нужен только как AssignTo для CancelButton ниже — маршрутизирует Esc на его Clicked тем же win32-механизмом, что и DefaultButton для Enter; свой OnClicked ему не нужен
+		cancelBtn   *walk.PushButton // для CancelButton: маршрутизирует Esc
 
 		all     []domain.FollowedChannel // подписки как пришли (отсортированы)
 		visible []domain.FollowedChannel // после фильтра — строки listBox по порядку
 
 		result []string
 		ok     bool
-		// closed ставится в UI-потоке после закрытия окна; фоновая
-		// загрузка проверяет его, прежде чем трогать виджеты.
-		closed bool
 	)
+
+	life := newDialogLife(owner)
 
 	// refresh пересобирает список под текущий текст в поле.
 	refresh := func() {
@@ -83,9 +74,8 @@ func showAddChannelDialog(owner *walk.MainWindow, d addChannelDialogData) ([]str
 		}
 	}
 
-	// accept — общий путь и для кнопки "Добавить", и для Enter
-	// (DefaultButton ниже маршрутизирует Enter на addBtn.Clicked сам, это
-	// штатный win32-механизм диалогов через IsDialogMessage), и для
+	// accept — общий путь для кнопки "Добавить", Enter (DefaultButton
+	// маршрутизирует его на addBtn.Clicked штатным механизмом диалогов) и
 	// двойного клика по строке списка.
 	accept := func() {
 		var picked []string
@@ -171,11 +161,7 @@ func showAddChannelDialog(owner *walk.MainWindow, d addChannelDialogData) ([]str
 		go func() {
 			list, err := d.twitch.GetFollowedChannels(d.viewerID)
 
-			owner.Synchronize(func() {
-				if closed {
-					return
-				}
-
+			life.post(func() {
 				if err != nil {
 					// Самая вероятная причина — токен выдан до того, как
 					// приложению понадобилось право читать подписки: тогда
@@ -201,7 +187,7 @@ func showAddChannelDialog(owner *walk.MainWindow, d addChannelDialogData) ([]str
 	}
 
 	dlg.Run()
-	closed = true
+	life.finish()
 
 	if !ok {
 		return nil, false

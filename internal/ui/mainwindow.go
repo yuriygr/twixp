@@ -35,6 +35,7 @@ import (
 	"github.com/lxn/walk/declarative"
 	"github.com/lxn/win"
 
+	"twixp/internal/app"
 	"twixp/internal/domain"
 )
 
@@ -50,28 +51,59 @@ import (
 // отрисована, к загрузке отношения не имеет.
 type ImageFetcher func(url string) (image.Image, error)
 
-// SettingsLoader читает сохранённые настройки (то же самое, что делает
-// store.Store.LoadSettings). Без error в сигнатуре — "настроек ещё
-// нет" не ошибка, а нормальный случай первого запуска (см.
-// domain.DefaultSettings).
-type SettingsLoader func() domain.Settings
-
 // SettingsSaver сохраняет настройки целиком (то же самое, что делает
 // store.Store.SaveSettings) — целиком, а не по одному изменённому
 // полю: settingsDialog и так уже держит актуальный domain.Settings
 // целиком и передаёт его при каждом изменении любого переключателя.
 type SettingsSaver func(domain.Settings) error
 
-// SignIn выполняет вход целиком: авторизацию и разворачивание рабочей
-// сессии (Helix-клиент, EventSub-хаб, ChatWorkspace, восстановление
-// сохранённых чатов).
+// Backend — всё, что окну нужно от остального приложения. Реализует его
+// composition root (bootstrap.Container); окно про infra, хранилище и
+// Twitch ничего не знает и видит только этот интерфейс.
 //
-// onPrompt == nil — сигнал "попробуй только тихо, без интерактива"
-// (аналог app.AuthService.TryReuse): используется автоматически при
-// старте окна, чтобы вернувшемуся пользователю не пришлось лишний раз
-// жать "Войти". onPrompt != nil — сигнал "можно и интерактивно", он же
-// и есть способ показать пользователю код устройства; используется
-// только в ответ на клик по кнопке "Войти".
+// Один интерфейс вместо набора отдельных функций в конструкторе: новая
+// потребность окна — это новый метод здесь, а не ещё один параметр
+// ui.New и ещё одно поле.
+type Backend interface {
+	// SignIn выполняет вход целиком: авторизацию и разворачивание рабочей
+	// сессии (Helix-клиент, EventSub-хаб, ChatWorkspace, восстановление
+	// сохранённых чатов).
+	//
+	// events — куда сообщать о событиях сессии (отзыв подписки, смена
+	// соединения, обновление каналов): окно передаёт себя, поэтому backend
+	// не должен знать о нём заранее и "присоединять" его отдельным шагом.
+	//
+	// onPrompt == nil — сигнал "попробуй только тихо, без интерактива"
+	// (аналог app.AuthService.TryReuse): используется автоматически при
+	// старте окна, чтобы вернувшемуся пользователю не пришлось лишний раз
+	// жать "Войти". onPrompt != nil — сигнал "можно и интерактивно", он же
+	// и есть способ показать пользователю код устройства; используется
+	// только в ответ на клик по кнопке "Войти".
+	SignIn(events app.SessionEvents, onPrompt func(userCode, verificationURI string)) (Session, error)
+
+	// FetchImage скачивает и декодирует картинку по ссылке (с кэшем).
+	FetchImage(url string) (image.Image, error)
+
+	// LoadSettings читает сохранённые настройки. Без error в сигнатуре —
+	// "настроек ещё нет" не ошибка, а нормальный случай первого запуска
+	// (см. domain.DefaultSettings).
+	LoadSettings() domain.Settings
+	// SaveSettings сохраняет настройки целиком, а не по одному полю:
+	// диалог настроек и так держит актуальный domain.Settings целиком.
+	SaveSettings(domain.Settings) error
+
+	// StartupWarning — предупреждение о деградации, которое надо показать
+	// пользователю сразу (например, "хранилище в памяти, настройки не
+	// сохраняются"); пусто, если всё в порядке.
+	StartupWarning() string
+
+	// OnSecondLaunch регистрирует действие на повторный запуск exe (окну
+	// нужно показать себя). f вызывается из фоновой горутины.
+	OnSecondLaunch(f func())
+}
+
+// SignIn — вход, уже привязанный к окну (см. Backend.SignIn): так его
+// получают страница входа и тихий вход при старте.
 type SignIn func(onPrompt func(userCode, verificationURI string)) (Session, error)
 
 // statusReporter — общий канал сообщений об ошибках/статусе для
@@ -95,7 +127,7 @@ type MainWindow struct {
 	window     *walk.MainWindow
 	statusItem *walk.StatusBarItem
 	// connectionStatusItem — статус соединения EventSub ("Подключено"/
-	// "Переподключение...", см. SetConnectionStatus). Пусто до первого
+	// "Переподключение...", см. ConnectionChanged). Пусто до первого
 	// подключения (до входа Hub ещё не существует).
 	connectionStatusItem *walk.StatusBarItem
 	pages                *pageHost
@@ -103,7 +135,8 @@ type MainWindow struct {
 	sidebar  *sidebar
 	chatPane *chatPane
 
-	signIn SignIn
+	backend Backend
+	signIn  SignIn
 
 	// settings — текущие настройки (см. domain.Settings). Загружаются
 	// один раз в New(), до входа — часть из них (AlwaysOnTop) имеет
@@ -140,8 +173,18 @@ type MainWindow struct {
 // после New запустить EnsureSignedIn в отдельной горутине — сама New
 // это не делает специально, чтобы не гнаться за собственным ещё не
 // присвоенным указателем (см. EnsureSignedIn).
-func New(signIn SignIn, fetchImage ImageFetcher, loadSettings SettingsLoader, saveSettings SettingsSaver) (*MainWindow, error) {
-	m := &MainWindow{signIn: signIn, settings: loadSettings(), saveSettings: saveSettings}
+func New(backend Backend) (*MainWindow, error) {
+	m := &MainWindow{
+		backend:      backend,
+		settings:     backend.LoadSettings(),
+		saveSettings: backend.SaveSettings,
+	}
+	// Окно передаёт себя как приёмник событий сессии: backend узнаёт о нём
+	// только в момент входа, отдельного шага "присоединить окно" нет.
+	m.signIn = func(onPrompt func(userCode, verificationURI string)) (Session, error) {
+		return backend.SignIn(m, onPrompt)
+	}
+	fetchImage := ImageFetcher(backend.FetchImage)
 
 	// chatPane создаётся первым, чтобы sidebar мог захватить его
 	// методы (ensureWatching/showChannel) как коллбэки — на момент
@@ -175,8 +218,19 @@ func New(signIn SignIn, fetchImage ImageFetcher, loadSettings SettingsLoader, sa
 	// требует m.window, который к этому моменту уже есть.
 	m.applySettings(m.settings)
 
+	// Повторный запуск exe — показать это окно. Подписка до Run безопасна:
+	// Synchronize дождётся цикла сообщений.
+	backend.OnSecondLaunch(m.notifySecondLaunch)
+
+	if warning := backend.StartupWarning(); warning != "" {
+		m.showStartupWarning(warning)
+	}
+
 	return m, nil
 }
+
+// MainWindow принимает события сессии чата (см. app.SessionEvents).
+var _ app.SessionEvents = (*MainWindow)(nil)
 
 // Run запускает событийный цикл. Блокируется, пока пользователь не
 // закроет окно.
@@ -341,11 +395,40 @@ func (m *MainWindow) onWindowClosing(canceled *bool, reason walk.CloseReason) {
 	}
 }
 
-// restoreFromTray возвращает окно из трея — по клику на "Открыть" в
-// меню значка или по левому клику на сам значок (см. setupTrayIcon).
+// restoreFromTray возвращает окно на экран: из трея (клик на "Открыть" в
+// меню значка или левый клик на сам значок, см. setupTrayIcon), из
+// свёрнутого состояния и из-под других окон. Вызывать только из UI-потока.
 func (m *MainWindow) restoreFromTray() {
 	m.window.SetVisible(true)
-	win.SetForegroundWindow(m.window.Handle())
+
+	hwnd := m.window.Handle()
+	// SetVisible не разворачивает свёрнутое окно: оно уже "видимое", только
+	// лежит кнопкой в панели задач. А безусловный SW_RESTORE нельзя: он
+	// заодно свернул бы обратно в обычный размер окно, которое пользователь
+	// развернул на весь экран.
+	if win.GetWindowLong(hwnd, win.GWL_STYLE)&win.WS_MINIMIZE != 0 {
+		win.ShowWindow(hwnd, win.SW_RESTORE)
+	}
+	win.SetForegroundWindow(hwnd)
+}
+
+// showStartupWarning показывает предупреждение, которое должно оставаться
+// видимым всё время работы (например, "хранилище в памяти, настройки не
+// сохраняются"). Выводится и в статус-баре, и в заголовке окна: статус-бар
+// очищается после входа, а заголовок остаётся. Безопасен для вызова из
+// любой горутины.
+func (m *MainWindow) showStartupWarning(text string) {
+	m.window.Synchronize(func() {
+		_ = m.window.SetTitle("TwiXP — " + text)
+		m.setStatus(text)
+	})
+}
+
+// notifySecondLaunch сообщает, что пользователь запустил приложение ещё
+// раз: второй экземпляр завершился, а первому нужно показать своё окно.
+// Безопасен для вызова из любой горутины (см. singleinstance).
+func (m *MainWindow) notifySecondLaunch() {
+	m.window.Synchronize(m.restoreFromTray)
 }
 
 // applySettings применяет settings ко всем виджетам, которые от них
@@ -537,15 +620,14 @@ func (m *MainWindow) applySignIn(result Session) {
 	m.sidebar.reload()
 }
 
-// NotifyChannelClosed сообщает пользователю, что чат закрылся не по
-// его инициативе — отзыв подписки Twitch'ом или провал пересоздания
-// подписки после реконнекта (composition root подключает это к
-// eventsub.Hub.OnRevoked/OnResubscribeFailed). Модальный диалог тут
+// ChannelClosed сообщает пользователю, что чат закрылся не по его
+// инициативе — отзыв подписки Twitch'ом или провал пересоздания подписки
+// после реконнекта (см. app.ChatSupervisor). Модальный диалог тут
 // оправдан (в отличие от обычных ошибок через logAndShowError) — это
 // не транзитная неполадка на фоне текущего действия пользователя, а
 // событие, которое стоит явно ему показать, даже если он сейчас
 // смотрит в другой чат. Безопасен для вызова из любой горутины.
-func (m *MainWindow) NotifyChannelClosed(channel domain.Channel, reason string) {
+func (m *MainWindow) ChannelClosed(channel domain.Channel, reason string) {
 	m.window.Synchronize(func() {
 		log.Printf("канал %s закрыт: %s", channel.Name, reason)
 		walk.MsgBox(m.window, "Чат закрыт",
@@ -555,14 +637,13 @@ func (m *MainWindow) NotifyChannelClosed(channel domain.Channel, reason string) 
 	})
 }
 
-// NotifyChannelsChanged сообщает, что данные открытых каналов
-// обновились не по действию пользователя (например, фоновое
-// обновление аватарок и имён после входа — см. main.go и
-// app.ChatWorkspace.RefreshProfiles), и список слева нужно
-// перерисовать. Безопасен для вызова из любой горутины, в том числе
+// ChannelsChanged сообщает, что данные открытых каналов обновились не по
+// действию пользователя (например, фоновое обновление аватарок и имён
+// после входа — см. app.ChatSupervisor.KeepProfilesFresh), и список слева
+// нужно перерисовать. Безопасен для вызова из любой горутины, в том числе
 // до завершения входа (тогда sidebar просто ничего не делает — при
 // завершении входа список всё равно будет прочитан заново).
-func (m *MainWindow) NotifyChannelsChanged() {
+func (m *MainWindow) ChannelsChanged() {
 	m.window.Synchronize(func() {
 		m.sidebar.refreshChannels()
 	})
@@ -584,12 +665,11 @@ func (m *MainWindow) setStatus(text string) {
 	_ = m.statusItem.SetText(text)
 }
 
-// SetConnectionStatus обновляет статус соединения EventSub в
-// статус-баре (см. Hub.OnConnected/OnDisconnected — вешаются в main.go,
-// сам Hub про UI не знает). Вызывается из фоновых горутин Hub, поэтому
-// Synchronize — тот же приём, что и везде при обращении к виджетам не
-// из UI-потока.
-func (m *MainWindow) SetConnectionStatus(connected bool) {
+// ConnectionChanged обновляет статус соединения EventSub в статус-баре
+// (см. app.ChatSupervisor.Connected/Disconnected; сам Hub про UI не
+// знает). Вызывается из фоновых горутин, поэтому Synchronize — тот же
+// приём, что и везде при обращении к виджетам не из UI-потока.
+func (m *MainWindow) ConnectionChanged(connected bool) {
 	m.window.Synchronize(func() {
 		text := "Переподключение..."
 		if connected {
