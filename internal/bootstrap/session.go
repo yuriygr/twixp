@@ -12,6 +12,7 @@ import (
 
 	"twixp/internal/app"
 	"twixp/internal/domain"
+	"twixp/internal/infra/badgecache"
 	"twixp/internal/infra/eventsub"
 	"twixp/internal/infra/helix"
 	"twixp/internal/lifecycle"
@@ -133,7 +134,7 @@ func (c *Container) SignIn(events app.SessionEvents, onPrompt func(domain.Device
 	return ui.Session{
 		Workspace: workspace,
 		Viewer:    me,
-		Twitch:    helixClient,
+		Twitch:    badgecache.New(helixClient, c.badgeCacheDir()),
 	}, nil
 }
 

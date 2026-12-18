@@ -59,10 +59,32 @@ func (e *wrappedError) Temporary() bool { return isTemporary(e.cause) }
 // AuthRequired — как у исходной ошибки.
 func (e *wrappedError) AuthRequired() bool { return isAuthRequired(e.cause) }
 
-// wrapError добавляет к ошибке контекст, сохраняя Temporary() и
-// AuthRequired().
+// droppedError — отправку отклонил сам Twitch (бан, таймаут, режим чата,
+// AutoMod): запрос дошёл, но сообщение в чат не попало. code/message —
+// сырые поля ответа Twitch, любое из них может быть пустым.
+type droppedError interface {
+	DropReason() (code, message string)
+}
+
+// droppedWrappedError — wrappedError, у которого есть и DropReason
+// исходной ошибки. Отдельный тип, чтобы признак не появлялся у ошибок,
+// где его не было.
+type droppedWrappedError struct {
+	wrappedError
+	drop droppedError
+}
+
+// DropReason — как у исходной ошибки.
+func (e *droppedWrappedError) DropReason() (code, message string) { return e.drop.DropReason() }
+
+// wrapError добавляет к ошибке контекст, сохраняя Temporary(),
+// AuthRequired() и DropReason().
 func wrapError(err error, format string, args ...interface{}) error {
-	return &wrappedError{msg: fmt.Sprintf(format, args...), cause: err}
+	w := wrappedError{msg: fmt.Sprintf(format, args...), cause: err}
+	if d, ok := err.(droppedError); ok {
+		return &droppedWrappedError{wrappedError: w, drop: d}
+	}
+	return &w
 }
 
 // logPanic — для defer в фоновых горутинах app: паника не роняет процесс

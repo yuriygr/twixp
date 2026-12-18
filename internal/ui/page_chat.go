@@ -124,6 +124,29 @@ func buildChatPage(m *MainWindow) pageFactory {
 								},
 							},
 						},
+						// Плашка отказа Twitch в отправке — та же тонкая
+						// строка, что и режимы, плюс маленькая «×». Скрыта,
+						// пока показанному каналу нечего сообщить, см.
+						// chatPane.updateDropBar.
+						declarative.Composite{
+							AssignTo: &m.chatPane.dropBar,
+							Visible:  false,
+							Layout: declarative.HBox{
+								Margins:     declarative.Margins{Left: 4, Top: 0, Right: 2, Bottom: 1},
+								SpacingZero: true,
+							},
+							Children: []declarative.Widget{
+								declarative.Label{
+									AssignTo:  &m.chatPane.dropLabel,
+									TextColor: walk.RGB(160, 0, 0),
+								},
+								declarative.PushButton{
+									Text:      "×",
+									MaxSize:   declarative.Size{Width: 20, Height: 18},
+									OnClicked: m.chatPane.onCloseDropClicked,
+								},
+							},
+						},
 						declarative.Composite{
 							AssignTo: &m.chatPane.replyBanner,
 							Visible:  false,

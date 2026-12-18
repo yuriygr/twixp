@@ -668,14 +668,12 @@ func (c *Client) Send(channel domain.Channel, text string, replyToMessageID stri
 	}
 
 	if result := out.Data[0]; !result.IsSent {
-		reason := "отклонено Twitch"
-		switch {
-		case result.DropReason != nil && result.DropReason.Message != "":
-			reason = result.DropReason.Message
-		case result.DropReason != nil && result.DropReason.Code != "":
-			reason = result.DropReason.Code
+		drop := &DropError{}
+		if result.DropReason != nil {
+			drop.Code = result.DropReason.Code
+			drop.Message = result.DropReason.Message
 		}
-		return fmt.Errorf("сообщение не отправлено: %s", reason)
+		return drop
 	}
 
 	return nil
@@ -867,6 +865,30 @@ func readAPIError(resp *http.Response) error {
 	json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(&body)
 	return &APIError{Status: resp.StatusCode, Message: body.Message}
 }
+
+// DropError — Twitch принял запрос на отправку (200 OK), но сообщение в чат
+// не пропустил (is_sent=false): бан, таймаут, режим чата, AutoMod и т.п.
+// Code/Message — поля drop_reason как есть (могут быть пустыми; коды
+// Twitch не публикует). Вызывающий код узнаёт её по методу DropReason, не
+// импортируя helix.
+type DropError struct {
+	Code    string
+	Message string
+}
+
+func (e *DropError) Error() string {
+	reason := "отклонено Twitch"
+	switch {
+	case e.Message != "":
+		reason = e.Message
+	case e.Code != "":
+		reason = e.Code
+	}
+	return "сообщение не отправлено: " + reason
+}
+
+// DropReason — сырые code и message из drop_reason.
+func (e *DropError) DropReason() (code, message string) { return e.Code, e.Message }
 
 // netError — запрос не дошёл до ответа: нет сети, DNS, таймаут, обрыв
 // TLS. Всегда временная: повтор через какое-то время может пройти, а

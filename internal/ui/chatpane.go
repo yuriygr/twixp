@@ -67,6 +67,13 @@ type chatPane struct {
 	modeBar   *walk.Composite
 	modeLabel *walk.Label
 
+	// dropBar/dropLabel — строка «Сообщение не отправлено: …» над полем
+	// ввода, когда Twitch отклонил отправку (бан, таймаут, режим чата,
+	// AutoMod). Скрыта, если показанному каналу нечего сообщить (см.
+	// updateDropBar). AssignTo из declarative-дерева в build().
+	dropBar   *walk.Composite
+	dropLabel *walk.Label
+
 	window *walk.MainWindow // для Synchronize из горутин; выставляется в New() после build()
 	status statusReporter
 
@@ -165,6 +172,11 @@ type chatPane struct {
 	// Только из UI-потока.
 	modes map[string]domain.ChatModes
 
+	// drops — текст плашки отказа Twitch по каналам (см. dropBar). Пишется
+	// при отказе, стирается успешной отправкой в канал, кнопкой «×» и
+	// forget. Только из UI-потока.
+	drops map[string]string
+
 	// replyTo — сообщение, на которое отвечаем следующей отправкой, из
 	// контекстного меню chatView ("Ответить"). nil — обычная отправка.
 	// Сбрасывается после отправки, явной отмены баннера и при
@@ -213,6 +225,7 @@ func newChatPane(status statusReporter, fetchIcon ImageFetcher) *chatPane {
 		fetchIcon:           fetchIcon,
 		history:             make(map[string][]chatLine),
 		modes:               make(map[string]domain.ChatModes),
+		drops:               make(map[string]string),
 		watching:            make(map[string]uint64),
 		badgeURLs:           make(map[string]map[domain.Badge]string),
 		badgeURLsInFlight:   make(pendingSet),
@@ -324,6 +337,7 @@ func (p *chatPane) showChannel(channelID string) {
 	p.displayedChannelID = channelID
 	p.view.setLines(p.history[channelID])
 	p.updateModeBar()
+	p.updateDropBar()
 }
 
 // forget вычищает состояние канала, который только что удалили из
@@ -349,11 +363,13 @@ func (p *chatPane) forget(channelID string) {
 	delete(p.chatters, channelID)
 	delete(p.watching, channelID)
 	delete(p.modes, channelID)
+	delete(p.drops, channelID)
 
 	if p.displayedChannelID == channelID {
 		p.displayedChannelID = ""
 		p.view.setLines(nil)
 		p.updateModeBar()
+		p.updateDropBar()
 	}
 }
 
@@ -512,6 +528,59 @@ func (p *chatPane) updateModeBar() {
 	}
 	p.modeLabel.SetText(labelText(strings.Join(labels, " · ")))
 	p.modeBar.SetVisible(true)
+}
+
+// dropReasoner — отказ Twitch в отправке: сырые code и message из
+// drop_reason (helix.DropError сквозь обёртку app).
+type dropReasoner interface {
+	DropReason() (code, message string)
+}
+
+// dropText — текст плашки отказа: сообщение Twitch, иначе код, иначе
+// общая фраза. Длинное обрезается: Label не переносит строки, а его
+// минимальная ширина — ширина текста.
+func dropText(code, message string) string {
+	reason := "отклонено Twitch"
+	switch {
+	case message != "":
+		reason = message
+	case code != "":
+		reason = code
+	}
+	return "Сообщение не отправлено: " + domain.TruncateRunes(reason, 70)
+}
+
+// setDrop запоминает (text != "") или стирает плашку отказа канала и,
+// если он показан, обновляет её. Только из UI-потока.
+func (p *chatPane) setDrop(channelID, text string) {
+	if p.drops[channelID] == text {
+		return
+	}
+	if text == "" {
+		delete(p.drops, channelID)
+	} else {
+		p.drops[channelID] = text
+	}
+	if p.displayedChannelID == channelID {
+		p.updateDropBar()
+	}
+}
+
+// updateDropBar показывает плашку отказа показанного канала либо прячет
+// её. Высота чата при этом меняется — прилипание к низу держит
+// chatView.onResized. Только из UI-потока.
+func (p *chatPane) updateDropBar() {
+	text := p.drops[p.displayedChannelID]
+	if text == "" {
+		p.dropBar.SetVisible(false)
+		return
+	}
+	p.dropLabel.SetText(labelText(text))
+	p.dropBar.SetVisible(true)
+}
+
+func (p *chatPane) onCloseDropClicked() {
+	p.setDrop(p.displayedChannelID, "")
 }
 
 // deleteMessage помечает сообщение с данным ID как удалённое (см.
@@ -747,9 +816,8 @@ func (p *chatPane) onCancelReplyClicked() {
 
 // onSendClicked/onInputKeyDown — отправка сообщения. Send — тоже
 // блокирующий HTTP-вызов к Helix, поэтому тоже в горутине; поле ввода
-// очищаем сразу (оптимистично), ошибку, если она случится, показываем
-// в статус-баре, не пытаясь вернуть текст обратно в поле — для первой
-// версии каркаса этого достаточно.
+// очищаем сразу (оптимистично), а при ошибке возвращаем текст обратно
+// (см. sendCurrentInput).
 func (p *chatPane) onSendClicked() {
 	p.sendCurrentInput()
 }
@@ -936,7 +1004,7 @@ func (p *chatPane) sendCurrentInput() {
 		return
 	}
 
-	_, service, ok := p.session.Workspace.Active()
+	channel, service, ok := p.session.Workspace.Active()
 	if !ok {
 		p.status.logAndShowError(fmt.Errorf("нет активного чата"))
 		return
@@ -961,11 +1029,26 @@ func (p *chatPane) sendCurrentInput() {
 		err := service.Send(text, replyToMessageID)
 
 		p.window.Synchronize(func() {
+			if p.closed {
+				return
+			}
 			if err == nil {
+				p.setDrop(channel.ID, "")
 				return
 			}
 
-			p.status.logAndShowError(err)
+			// Отказ Twitch — плашкой над полем ввода, сырые поля в журнал;
+			// прочие ошибки — как раньше, в статус-бар.
+			if d, ok := err.(dropReasoner); ok {
+				code, message := d.DropReason()
+				log.Printf("отправка в %s отклонена Twitch: code=%q message=%q", channel.Name, code, message)
+				// Канал могли успеть удалить (forget) — тогда плашку не храним.
+				if p.watching[channel.ID] != 0 {
+					p.setDrop(channel.ID, dropText(code, message))
+				}
+			} else {
+				p.status.logAndShowError(err)
+			}
 
 			// Twitch мог отклонить отправку уже ПОСЛЕ того, как мы
 			// оптимистично очистили поле и баннер ответа (бан, таймаут,
@@ -984,7 +1067,8 @@ func (p *chatPane) sendCurrentInput() {
 			end := domain.UTF16IndexFromRune(text, len([]rune(text)))
 			p.input.SetTextSelection(end, end)
 
-			if originalReplyTo != nil {
+			// Ответ — только в тот же канал (см. showChannel).
+			if originalReplyTo != nil && p.displayedChannelID == channel.ID {
 				p.startReply(*originalReplyTo)
 			}
 		})
