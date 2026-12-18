@@ -681,8 +681,8 @@ func (m *MainWindow) applySignIn(result Session) {
 		return
 	}
 	if signPage != nil {
-		// Виджеты страницы входа уже уничтожены — картинку можно освободить.
-		signPage.disposeImages()
+		// Виджеты страницы входа уже уничтожены — QR и шрифт можно освободить.
+		signPage.disposeGDI()
 	}
 
 	// Один объект на оба компонента: вошли — значит, есть всё сразу
