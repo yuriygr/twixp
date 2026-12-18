@@ -377,6 +377,46 @@ func TestSendDropReason(t *testing.T) {
 	if _, ok := err.(*APIError); ok {
 		t.Fatal("отказ по существу (200 OK) — не HTTP-ошибка")
 	}
+	d, ok := err.(interface{ DropReason() (string, string) })
+	if !ok {
+		t.Fatalf("ошибка %T без DropReason", err)
+	}
+	if code, msg := d.DropReason(); code != "msg_duplicate" || msg != "дубликат" {
+		t.Fatalf("DropReason = %q, %q", code, msg)
+	}
+}
+
+// Отказ без drop_reason и с одним только кодом: текст понятный, метод есть.
+func TestSendDropWithoutReason(t *testing.T) {
+	for _, c := range []struct{ body, text, code string }{
+		{`{"data":[{"is_sent":false}]}`, "сообщение не отправлено: отклонено Twitch", ""},
+		{`{"data":[{"is_sent":false,"drop_reason":{"code":"channel_settings"}}]}`, "сообщение не отправлено: channel_settings", "channel_settings"},
+	} {
+		cl, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(c.body)) })
+		cl.SenderID = "me"
+		err := cl.Send(domain.Channel{ID: "42"}, "привет", "")
+		d, ok := err.(*DropError)
+		if !ok {
+			t.Fatalf("%s: ошибка %T (%v), ожидали *DropError", c.body, err, err)
+		}
+		if err.Error() != c.text {
+			t.Fatalf("%s: текст %q", c.body, err.Error())
+		}
+		if code, msg := d.DropReason(); code != c.code || msg != "" {
+			t.Fatalf("%s: DropReason = %q, %q", c.body, code, msg)
+		}
+	}
+}
+
+// Отправленное сообщение — без ошибки.
+func TestSendOK(t *testing.T) {
+	cl, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"data":[{"message_id":"m1","is_sent":true}]}`))
+	})
+	cl.SenderID = "me"
+	if err := cl.Send(domain.Channel{ID: "42"}, "привет", ""); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestSendRequiresSender(t *testing.T) {

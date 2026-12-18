@@ -143,6 +143,16 @@ func New(cfg Config) (*Container, error) {
 	return c, nil
 }
 
+// badgeCacheDir — каталог кэша каталогов бейджей: рядом с картинками, в
+// подкаталоге (imgcache подкаталоги не трогает). Пусто, если хранилище
+// в памяти, — тогда каталоги бейджей не кэшируются на диске.
+func (c *Container) badgeCacheDir() string {
+	if !c.store.Persistent() {
+		return ""
+	}
+	return filepath.Join(c.dataDir, "cache", "badges")
+}
+
 // openStore открывает файловое хранилище. Старый data рядом с exe
 // (appdir.LegacyDirs) — источник одноразовой миграции: store.New сам
 // перенесёт оттуда данные, зашифрует токен и удалит старый файл с открытым

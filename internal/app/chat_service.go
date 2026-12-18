@@ -88,7 +88,8 @@ func (s *ChatService) ChatModes() <-chan domain.ChatModes {
 
 // Send отправляет сообщение в текущий подключённый канал.
 // replyToMessageID — ID сообщения, на которое отвечаем, либо "" для
-// обычного сообщения (не Twitch-реплая).
+// обычного сообщения (не Twitch-реплая). Ошибка отправителя сохраняет
+// Temporary/AuthRequired/DropReason (см. wrapError).
 func (s *ChatService) Send(text string, replyToMessageID string) error {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -105,7 +106,8 @@ func (s *ChatService) Send(text string, replyToMessageID string) error {
 	}
 
 	if err := s.sender.Send(channel, text, replyToMessageID); err != nil {
-		return fmt.Errorf("send chat message to channel %s: %v", channel.Name, err)
+		// wrapError, а не fmt.Errorf: окну нужен DropReason() отказа Twitch.
+		return wrapError(err, "send chat message to channel %s", channel.Name)
 	}
 	return nil
 }
