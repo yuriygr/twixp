@@ -48,7 +48,7 @@ var errShuttingDown = errors.New("приложение закрывается")
 // возвращает ErrAlreadySignedIn. Сессия закрывается вместе с контейнером
 // (Close); сохранённые чаты открываются в фоне уже после возврата — окно
 // узнаёт о них через events.ChannelsChanged.
-func (c *Container) SignIn(events app.SessionEvents, onPrompt func(userCode, verificationURI string)) (ui.Session, error) {
+func (c *Container) SignIn(events app.SessionEvents, onPrompt func(domain.DeviceCode)) (ui.Session, error) {
 	if err := c.beginSignIn(); err != nil {
 		return ui.Session{}, err
 	}
@@ -136,6 +136,11 @@ func (c *Container) SignIn(events app.SessionEvents, onPrompt func(userCode, ver
 		Twitch:    helixClient,
 	}, nil
 }
+
+// CancelSignIn прерывает ожидание кода в идущем интерактивном SignIn
+// (кнопка «Отмена» на странице входа): тот возвращает app.ErrAuthCanceled,
+// сохранённый токен не трогается. Часть ui.Backend.
+func (c *Container) CancelSignIn() { c.auth.CancelAuthorize() }
 
 // beginSignIn отмечает начало входа; ErrAlreadySignedIn — вход уже
 // выполнен или выполняется.

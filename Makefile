@@ -41,8 +41,8 @@ WIN_COMMIT  = 785c4956069227e430929ac27bfa26af2ff25dfb
 
 help:
 	@echo "Ядро (domain/app/infra, текущий Go, без GOPATH):"
-	@echo "  make vet-core   — go vet по domain/app/infra"
-	@echo "  make test       — go test по domain/app/infra (то же ядро, что и vet-core)"
+	@echo "  make vet-core   — go vet по domain/app/infra/qr"
+	@echo "  make test       — go test по domain/app/infra/qr (то же ядро, что и vet-core)"
 	@echo "  make fmt        — список неотформатированных файлов во всём репозитории"
 	@echo "  make rsrc       — сборка манифеста"
 	@echo ""
@@ -55,14 +55,14 @@ help:
 # --- Ядро --------------------------------------------------------------
 
 vet-core:
-	$(GO) vet $(CORE_MOD) ./internal/domain/... ./internal/app/... ./internal/infra/... ./internal/lifecycle/...
+	$(GO) vet $(CORE_MOD) ./internal/domain/... ./internal/app/... ./internal/infra/... ./internal/lifecycle/... ./internal/qr/...
 
 # Тесты ядра (domain/app/infra): чистая логика, которую можно проверить
 # без Windows и GOPATH-тулчейна. Пакеты без тестов go test просто
 # пропускает ("no test files"), так что список менять не нужно, когда
 # тесты появляются в новом пакете.
 test:
-	$(GO) test $(CORE_MOD) -race ./internal/domain/... ./internal/app/... ./internal/infra/... ./internal/lifecycle/...
+	$(GO) test $(CORE_MOD) -race ./internal/domain/... ./internal/app/... ./internal/infra/... ./internal/lifecycle/... ./internal/qr/...
 
 fmt:
 	@gofmt -l .

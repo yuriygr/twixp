@@ -88,7 +88,7 @@ type ChannelStore interface {
 //
 // onPrompt вызывается РОВНО ОДИН РАЗ за вызов Authorize, как только
 // код готов к показу пользователю, — именно так UI узнаёт, что
-// показать на экране. Может быть вызван из другой горутины, чем та,
+// показать на экране (код, адрес, срок действия — domain.DeviceCode). Может быть вызван из другой горутины, чем та,
 // что вызвала Authorize, и Authorize в этот момент ещё не возвращается
 // (он продолжает опрашивать сервер дальше, пока пользователь не введёт
 // код или не истечёт таймаут) — так что onPrompt вызывается СТРОГО ДО
@@ -103,11 +103,11 @@ type ChannelStore interface {
 //
 // ctx позволяет прервать долгую (до нескольких минут — пока
 // пользователь не введёт код) интерактивную попытку входа снаружи —
-// см. AuthService.Logout, который отменяет текущий Authorize, если он
-// в процессе. Реализация обязана проверять ctx.Done() в цикле опроса
+// см. AuthService.CancelAuthorize и AuthService.Logout, которые отменяют
+// текущий Authorize, если он в процессе. Реализация обязана проверять ctx.Done() в цикле опроса
 // и возвращать ctx.Err() при отмене, а не игнорировать её.
 type AuthFlow interface {
-	Authorize(ctx context.Context, onPrompt func(userCode, verificationURI string)) (domain.Token, error)
+	Authorize(ctx context.Context, onPrompt func(domain.DeviceCode)) (domain.Token, error)
 }
 
 // TokenRefresher — тихое обновление access token по refresh token,

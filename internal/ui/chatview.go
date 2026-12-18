@@ -294,7 +294,11 @@ func (v *chatView) attach(widget *walk.CustomWidget) {
 			if text == "" {
 				text = v.contextLine.SystemMessage
 			}
-			_ = walk.Clipboard().SetText(text)
+			// Clear делает окно владельцем буфера: без него SetText дописал
+			// бы текст к чужим форматам.
+			if clip := walk.Clipboard(); clip.Clear() == nil {
+				_ = clip.SetText(text)
+			}
 		})
 		_ = menu.Actions().Add(copyMsg)
 
