@@ -62,13 +62,13 @@ vet-core:
 # пропускает ("no test files"), так что список менять не нужно, когда
 # тесты появляются в новом пакете.
 test:
-	$(GO) test $(CORE_MOD) ./internal/domain/... ./internal/app/... ./internal/infra/... ./internal/lifecycle/...
+	$(GO) test $(CORE_MOD) -race ./internal/domain/... ./internal/app/... ./internal/infra/... ./internal/lifecycle/...
 
 fmt:
 	@gofmt -l .
 
 rsrc:
-	go run github.com/akavel/rsrc -ico .assets/app.ico -manifest .assets/manifest.xml -arch 386 -o rsrc.syso
+	$(GO) run github.com/akavel/rsrc@v0.10.2 -ico .assets/app.ico -manifest .assets/manifest.xml -arch 386 -o rsrc.syso
 
 # --- TwiXP ---------------------------------------------------------------
 
