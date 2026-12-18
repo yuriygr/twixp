@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -71,23 +72,74 @@ type apiError struct {
 	Message string `json:"message"`
 }
 
-// decodeAPIError разбирает тело ответа Twitch OAuth с ошибкой. Ошибку
-// самого декодирования тихо игнорируем — тогда apiErr просто остаётся
-// нулевым, а resp.StatusCode всё равно есть, чтобы дать осмысленное
-// сообщение (см. tokenErrorf).
-func decodeAPIError(resp *http.Response) apiError {
-	var apiErr apiError
-	_ = json.NewDecoder(resp.Body).Decode(&apiErr)
-	return apiErr
+// maxBodyBytes — потолок чтения тела ответа id.twitch.tv: настоящие
+// ответы — сотни байт.
+const maxBodyBytes = 64 << 10
+
+// Паузы опроса — переменные ради тестов (чтобы не ждать секундами).
+var (
+	// defaultPollInterval — пауза между опросами, если Twitch не прислал
+	// свой interval.
+	defaultPollInterval = 5 * time.Second
+	// slowDownStep — на сколько увеличить паузу по ответу slow_down
+	// (RFC 8628, 3.5).
+	slowDownStep = 5 * time.Second
+)
+
+// TokenError — ошибка обращения к серверу авторизации Twitch: либо
+// ответ с HTTP-статусом ошибки (Status, Message), либо сбой сети, когда
+// ответа не было вовсе (Status == 0, Err).
+//
+// Вызывающий код (app.AuthService) различает случаи по методам, не
+// импортируя этот пакет: InvalidGrant() — сервер окончательно отверг
+// refresh-токен, Temporary() — повторить позже (сеть, 429, 5xx).
+type TokenError struct {
+	Status  int
+	Message string
+	Err     error
 }
 
-// tokenErrorf форматирует "status %d: %s" — общий хвост для
-// requestDeviceCode и Refresh. pollForToken сюда не заходит: ему нужно
-// само сообщение (apiErr.Message) для разбора pending/slow_down, а не
-// сразу готовый error.
-func tokenErrorf(resp *http.Response) error {
-	apiErr := decodeAPIError(resp)
-	return fmt.Errorf("status %d: %s", resp.StatusCode, apiErr.Message)
+func (e *TokenError) Error() string {
+	if e.Status == 0 {
+		if e.Err == nil {
+			return "нет ответа от сервера авторизации"
+		}
+		return e.Err.Error()
+	}
+	if e.Message != "" {
+		return fmt.Sprintf("status %d: %s", e.Status, e.Message)
+	}
+	return fmt.Sprintf("status %d", e.Status)
+}
+
+// HTTPStatus — HTTP-статус ответа (0 — ответа не было).
+func (e *TokenError) HTTPStatus() int { return e.Status }
+
+// Temporary сообщает, что запрос может пройти при повторе: ответа не
+// было (сеть, таймаут) либо сервер перегружен (429) или сбоит (5xx).
+func (e *TokenError) Temporary() bool {
+	return e.Status == 0 || e.Status == http.StatusTooManyRequests || e.Status >= 500
+}
+
+// InvalidGrant сообщает, что сервер окончательно отверг запрос: для
+// Refresh это значит, что refresh-токен отозван, истёк или уже
+// использован (Twitch отвечает 400 "Invalid refresh token", реже 401) —
+// повторять с ним бесполезно, нужен новый вход.
+func (e *TokenError) InvalidGrant() bool {
+	return e.Status == http.StatusBadRequest || e.Status == http.StatusUnauthorized
+}
+
+// readTokenError собирает *TokenError из ответа с ошибкой. Ошибку
+// разбора тела тихо игнорируем — статус всё равно есть.
+func readTokenError(resp *http.Response) *TokenError {
+	var apiErr apiError
+	_ = json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(&apiErr)
+	return &TokenError{Status: resp.StatusCode, Message: apiErr.Message}
+}
+
+// decodeBody разбирает успешный JSON-ответ в out (не больше maxBodyBytes).
+func decodeBody(resp *http.Response, out interface{}) error {
+	return json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(out)
 }
 
 // toDomain переносит ответ Twitch в domain.Token, посчитав абсолютное
@@ -103,9 +155,6 @@ func (t tokenResponse) toDomain() domain.Token {
 	}
 }
 
-// postForm — тот же PostForm у http.Client, но с context: ctx.Done()
-// обрывает запрос на лету (не только между попытками — см. ctx.Done()
-// в pollForToken), а не только не даёт запустить следующий.
 // postForm — тот же PostForm у http.Client, но с context: ctx.Done()
 // обрывает запрос на лету (не только между попытками — см. ctx.Done()
 // в pollForToken), а не только не даёт запустить следующий.
@@ -158,27 +207,41 @@ func (f *DeviceFlow) requestDeviceCode(ctx context.Context) (*deviceCodeResponse
 
 	resp, err := f.postForm(ctx, f.DeviceCodeURL, form)
 	if err != nil {
-		return nil, err
+		return nil, &TokenError{Err: err}
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, tokenErrorf(resp)
+		return nil, readTokenError(resp)
 	}
 
 	var dc deviceCodeResponse
-	if err := json.NewDecoder(resp.Body).Decode(&dc); err != nil {
+	if err := decodeBody(resp, &dc); err != nil {
 		return nil, err
 	}
 	return &dc, nil
 }
 
+// pollForToken опрашивает токен-эндпоинт, пока пользователь не введёт
+// код. До истечения кода (deadline) переживает сбои: сетевая ошибка,
+// 429 и 5xx — повод подождать и спросить снова, а не обрывать вход,
+// пока пользователь набирает код. Окончательны только ответы по
+// существу: access_denied (пользователь отказал), expired_token,
+// неверный device code и прочие 4xx.
 func (f *DeviceFlow) pollForToken(ctx context.Context, dc *deviceCodeResponse) (*tokenResponse, error) {
 	interval := time.Duration(dc.Interval) * time.Second
 	if interval <= 0 {
-		interval = 5 * time.Second
+		interval = defaultPollInterval
 	}
 	deadline := time.Now().Add(time.Duration(dc.ExpiresIn) * time.Second)
+
+	failing := false // идёт серия временных сбоев (в журнал — только первый)
+	transient := func(err error) {
+		if !failing {
+			log.Println("device flow: временный сбой, продолжаю опрос:", err)
+		}
+		failing = true
+	}
 
 	for time.Now().Before(deadline) {
 		select {
@@ -194,12 +257,16 @@ func (f *DeviceFlow) pollForToken(ctx context.Context, dc *deviceCodeResponse) (
 
 		resp, err := f.postForm(ctx, f.TokenURL, form)
 		if err != nil {
-			return nil, err
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			transient(err)
+			continue
 		}
 
 		if resp.StatusCode == http.StatusOK {
 			var tok tokenResponse
-			decErr := json.NewDecoder(resp.Body).Decode(&tok)
+			decErr := decodeBody(resp, &tok)
 			resp.Body.Close()
 			if decErr != nil {
 				return nil, decErr
@@ -207,17 +274,23 @@ func (f *DeviceFlow) pollForToken(ctx context.Context, dc *deviceCodeResponse) (
 			return &tok, nil
 		}
 
-		apiErr := decodeAPIError(resp)
+		tokErr := readTokenError(resp)
 		resp.Body.Close()
 
-		msg := strings.ToLower(apiErr.Message)
+		if tokErr.Temporary() {
+			transient(tokErr)
+			continue
+		}
+		failing = false
+
+		msg := strings.ToLower(tokErr.Message)
 		switch {
 		case strings.Contains(msg, "pending"):
 			// пользователь ещё не подтвердил — ждём дальше
 		case strings.Contains(msg, "slow"):
-			interval += 5 * time.Second
+			interval += slowDownStep
 		default:
-			return nil, fmt.Errorf("twitch returned: %q (status %d)", apiErr.Message, resp.StatusCode)
+			return nil, fmt.Errorf("twitch returned: %q (status %d)", tokErr.Message, tokErr.Status)
 		}
 	}
 
@@ -232,6 +305,10 @@ func (f *DeviceFlow) pollForToken(ctx context.Context, dc *deviceCodeResponse) (
 // становится недействителен, а взамен приходит НОВЫЙ refresh token,
 // который обязательно нужно сохранить вместо старого (это делает
 // вызывающий код — AuthService — через Save после успешного Refresh).
+//
+// Ошибка — *TokenError, если сервер ответил ошибкой или не ответил
+// вовсе (InvalidGrant/Temporary различают "токен отозван" и "нет
+// связи"); ошибка разбора успешного ответа — обычная.
 func (f *DeviceFlow) Refresh(refreshToken string) (domain.Token, error) {
 	form := url.Values{}
 	form.Set("grant_type", "refresh_token")
@@ -240,17 +317,17 @@ func (f *DeviceFlow) Refresh(refreshToken string) (domain.Token, error) {
 
 	resp, err := f.HTTP.PostForm(f.TokenURL, form)
 	if err != nil {
-		return domain.Token{}, err
+		return domain.Token{}, &TokenError{Err: err}
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return domain.Token{}, tokenErrorf(resp)
+		return domain.Token{}, readTokenError(resp)
 	}
 
 	var tok tokenResponse
-	if err := json.NewDecoder(resp.Body).Decode(&tok); err != nil {
-		return domain.Token{}, err
+	if err := decodeBody(resp, &tok); err != nil {
+		return domain.Token{}, fmt.Errorf("разобрать ответ refresh: %v", err)
 	}
 
 	return tok.toDomain(), nil

@@ -10,19 +10,20 @@ import (
 
 	"github.com/lxn/walk"
 	"github.com/lxn/walk/declarative"
+	"github.com/lxn/win"
 
 	"twixp/internal/domain"
 )
 
-// Общий каркас информационных окон ("Профиль пользователя", "Информация о
-// канале") и диалога добавления канала.
+// Общий каркас окон приложения: информационные окна, диалоги добавления
+// канала и настроек, подтверждения и сообщения об ошибках.
 //
-// Информационные окна — только walk.Dialog (declarative.Dialog + Run), а
-// не walk.MsgBox. В пиненной версии lxn/walk функции из Synchronize
-// выполняет собственный цикл сообщений walk (FormBase.mainLoop →
-// runSynchronized), а MsgBox — системный MessageBox со своим циклом без
-// этого вызова: пока он открыт, обновления из фоновых горутин (в том числе
-// новые сообщения чата) копятся в очереди и не показываются.
+// Все окна — walk.Dialog (declarative.Dialog + runModal), а не walk.MsgBox.
+// В пиненной версии lxn/walk функции из Synchronize выполняет собственный
+// цикл сообщений walk (FormBase.mainLoop → runSynchronized), а MsgBox —
+// системный MessageBox со своим циклом без этого вызова: пока он открыт,
+// обновления из фоновых горутин (в том числе новые сообщения чата) копятся
+// в очереди и не показываются.
 
 // profileAvatarSize — сторона квадрата под аватарку в окнах.
 const profileAvatarSize = 72
@@ -127,7 +128,7 @@ func (a *avatarBox) dispose() {
 func avatarHeader(avatar *avatarBox, name string, nameColor walk.Color, rows ...declarative.Widget) declarative.Widget {
 	column := []declarative.Widget{
 		declarative.Label{
-			Text:      name,
+			Text:      labelText(name),
 			TextColor: nameColor,
 			Font:      declarative.Font{Family: "Tahoma", PointSize: 11, Bold: true},
 		},
@@ -192,4 +193,118 @@ func openChannelPage(login string) {
 	if err := openURL("https://www.twitch.tv/" + url.PathEscape(login)); err != nil {
 		log.Println("открыть страницу в браузере:", err)
 	}
+}
+
+// labelText готовит произвольный текст (ник, сообщение, название) для
+// walk.Label: STATIC без SS_NOPREFIX считает "&" префиксом мнемоники —
+// "Dungeons & Dragons" показался бы с подчёркнутой "D".
+func labelText(s string) string {
+	return strings.Replace(s, "&", "&&", -1)
+}
+
+// runModal показывает диалог модально и возвращает его результат.
+//
+// При закрытии диалога с владельцем walk снимает с владельца TOPMOST
+// (SetWindowPos(owner, HWND_NOTOPMOST) в FormBase.WndProc, WM_CLOSE), из-за
+// чего "Поверх остальных окон" сбрасывалось после любого окна. Поэтому
+// состояние владельца запоминается в момент закрытия (Closing приходит до
+// этого вызова walk, и после обработчиков, подписанных раньше, — например,
+// применения настроек) и восстанавливается после Run.
+func runModal(owner walk.Form, dlg *walk.Dialog) int {
+	topmost := false
+	dlg.Closing().Attach(func(canceled *bool, reason walk.CloseReason) {
+		topmost = isTopmost(owner)
+	})
+
+	result := dlg.Run()
+
+	if topmost {
+		setTopmost(owner, true)
+	}
+	return result
+}
+
+func isTopmost(form walk.Form) bool {
+	if form == nil || form.Handle() == 0 {
+		return false
+	}
+	return win.GetWindowLong(form.Handle(), win.GWL_EXSTYLE)&win.WS_EX_TOPMOST != 0
+}
+
+// setTopmost включает или выключает "поверх остальных окон" без активации
+// окна.
+func setTopmost(form walk.Form, on bool) {
+	if form == nil || form.Handle() == 0 {
+		return
+	}
+	after := win.HWND_NOTOPMOST
+	if on {
+		after = win.HWND_TOPMOST
+	}
+	win.SetWindowPos(form.Handle(), after, 0, 0, 0, 0, win.SWP_NOMOVE|win.SWP_NOSIZE|win.SWP_NOACTIVATE)
+}
+
+// textDialog — небольшое окно с текстом и кнопками (подтверждение или
+// сообщение). okText пусто — только кнопка cancelText. Возвращает true,
+// если нажата okText.
+func textDialog(owner walk.Form, title, text, okText, cancelText string) bool {
+	var (
+		dlg       *walk.Dialog
+		okBtn     *walk.PushButton
+		cancelBtn *walk.PushButton
+	)
+
+	var buttons []declarative.Widget
+	if okText != "" {
+		buttons = append(buttons, declarative.PushButton{
+			AssignTo:  &okBtn,
+			Text:      okText,
+			OnClicked: func() { dlg.Accept() },
+		})
+	}
+	buttons = append(buttons, declarative.PushButton{
+		AssignTo:  &cancelBtn,
+		Text:      cancelText,
+		OnClicked: func() { dlg.Cancel() },
+	})
+
+	defaultBtn := &cancelBtn
+	if okText != "" {
+		defaultBtn = &okBtn
+	}
+
+	// Многострочный STATIC в этой сборке walk рисует переводы строк
+	// "тофу" (см. page_sign.go), поэтому каждая строка — отдельный Label.
+	var rows []declarative.Widget
+	for _, line := range strings.Split(text, "\n") {
+		rows = append(rows, declarative.Label{Text: labelText(line)})
+	}
+	rows = append(rows, declarative.VSpacer{Size: 4}, buttonRow(buttons...))
+
+	err := (declarative.Dialog{
+		AssignTo:      &dlg,
+		Icon:          appIcon(),
+		Title:         title,
+		MinSize:       declarative.Size{Width: 280},
+		Layout:        declarative.VBox{},
+		DefaultButton: defaultBtn,
+		CancelButton:  &cancelBtn,
+		Children:      rows,
+	}).Create(owner)
+	if err != nil {
+		log.Println("окно "+title+":", err)
+		return false
+	}
+
+	return runModal(owner, dlg) == walk.DlgCmdOK
+}
+
+// confirmDialog — вопрос с кнопками okText/"Отмена".
+func confirmDialog(owner walk.Form, title, text, okText string) bool {
+	return textDialog(owner, title, text, okText, "Отмена")
+}
+
+// messageDialog — сообщение с одной кнопкой "Закрыть".
+func messageDialog(owner walk.Form, title, text string) {
+	textDialog(owner, title, text, "", "Закрыть")
 }

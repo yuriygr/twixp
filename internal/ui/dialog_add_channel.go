@@ -186,7 +186,7 @@ func showAddChannelDialog(owner *walk.MainWindow, d addChannelDialogData) ([]str
 		}()
 	}
 
-	dlg.Run()
+	runModal(owner, dlg)
 	life.finish()
 
 	if !ok {

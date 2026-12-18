@@ -1,8 +1,6 @@
 package eventsub
 
 import (
-	"fmt"
-
 	"twixp/internal/app"
 	"twixp/internal/domain"
 )
@@ -52,10 +50,11 @@ func (r *hubReader) ChatModes() <-chan domain.ChatModes {
 	return r.state.modes
 }
 
-// Close реализует app.ChatReader.
+// Close реализует app.ChatReader. Неподключённому читателю (Connect не
+// вызывался или не удался) закрывать нечего — это не ошибка.
 func (r *hubReader) Close() error {
 	if r.state == nil {
-		return fmt.Errorf("reader is not connected")
+		return nil
 	}
 	return r.hub.unsubscribe(r.channel.ID)
 }

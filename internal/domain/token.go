@@ -10,10 +10,21 @@ type Token struct {
 	ExpiresAt    time.Time
 }
 
-// Expired сообщает, истёк ли токен. Нулевое значение ExpiresAt
-// трактуется как "срок неизвестен" и не считается истёкшим —
-// в этом случае источником истины становится 401-ответ сервера,
-// а не наше собственное предположение о времени жизни токена.
+// TokenExpiryMargin — за сколько до ExpiresAt токен уже считается
+// истёкшим. Запрос, начатый за секунду до срока, доходит до Twitch уже
+// после него, а часы машины могут отставать; лучше обновить токен чуть
+// раньше, чем получить 401 посреди работы.
+const TokenExpiryMargin = 60 * time.Second
+
+// Expired сообщает, истёк ли токен (с запасом TokenExpiryMargin).
+// Нулевое значение ExpiresAt трактуется как "срок неизвестен" и не
+// считается истёкшим — в этом случае источником истины становится
+// 401-ответ сервера, а не наше собственное предположение о времени
+// жизни токена.
 func (t Token) Expired() bool {
-	return !t.ExpiresAt.IsZero() && time.Now().After(t.ExpiresAt)
+	return t.expiredAt(time.Now())
+}
+
+func (t Token) expiredAt(now time.Time) bool {
+	return !t.ExpiresAt.IsZero() && !now.Add(TokenExpiryMargin).Before(t.ExpiresAt)
 }

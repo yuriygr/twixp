@@ -220,3 +220,97 @@ func TestHTTPDownloader(t *testing.T) {
 		t.Fatal("недоступный сервер — ошибка")
 	}
 }
+
+// pngOfSize — PNG заданного размера; одноцветный, поэтому файл маленький
+// при любом числе пикселей.
+func pngOfSize(t *testing.T, w, h int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewGray(image.Rect(0, 0, w, h))); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestPixelBombRejectedBeforeDecode(t *testing.T) {
+	dir := tempDir(t)
+	defer os.RemoveAll(filepath.Dir(dir))
+
+	bomb := pngOfSize(t, 1025, 1024)
+	c := New(dir, 1<<20, func(string) ([]byte, error) { return bomb, nil })
+	if _, err := c.Fetch("u"); err == nil || !strings.Contains(err.Error(), "больше допустимого") {
+		t.Fatalf("картинка больше потолка пикселей должна отвергаться, получили %v", err)
+	}
+	if _, err := os.Stat(c.path("u")); err == nil {
+		t.Fatal("отвергнутая картинка не должна попадать в кэш")
+	}
+
+	// Такая же, но уже лежащая на диске (кэш от старой версии) — тоже не декодируется.
+	os.MkdirAll(dir, 0700)
+	ioutil.WriteFile(c.path("v"), bomb, 0600)
+	ok := pngOfSize(t, 1024, 1024)
+	c2 := New(dir, 1<<20, func(string) ([]byte, error) { return ok, nil })
+	img, err := c2.Fetch("v")
+	if err != nil || img.Bounds().Dx() != 1024 {
+		t.Fatalf("файл-бомба на диске должен перекачаться: %v", err)
+	}
+}
+
+func TestPruneScansDirectoryOnlyWhenNeeded(t *testing.T) {
+	dir := tempDir(t)
+	defer os.RemoveAll(filepath.Dir(dir))
+	data := pngBytes(t)
+	size := int64(len(data))
+
+	// Лимит на три файла.
+	c := New(dir, size*3+size/2, func(string) ([]byte, error) { return data, nil })
+	for _, u := range []string{"a", "b", "c"} {
+		if _, err := c.Fetch(u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c.scans != 1 {
+		t.Fatalf("в пределах лимита каталог обходится один раз (подсчёт размера), обходов: %d", c.scans)
+	}
+	if c.total != size*3 {
+		t.Fatalf("учтённый размер %d, ожидали %d", c.total, size*3)
+	}
+
+	if _, err := c.Fetch("d"); err != nil { // превышение
+		t.Fatal(err)
+	}
+	if c.scans != 2 {
+		t.Fatalf("превышение лимита — повод обойти каталог, обходов: %d", c.scans)
+	}
+	if c.total > c.maxBytes {
+		t.Fatalf("после вытеснения размер %d больше лимита %d", c.total, c.maxBytes)
+	}
+	entries, _ := ioutil.ReadDir(dir)
+	if len(entries) != 3 {
+		t.Fatalf("после вытеснения файлов %d, ожидали 3", len(entries))
+	}
+}
+
+func TestPruneCountsFilesFromPreviousRun(t *testing.T) {
+	dir := tempDir(t)
+	defer os.RemoveAll(filepath.Dir(dir))
+	data := pngBytes(t)
+	size := int64(len(data))
+
+	c1 := New(dir, 1<<20, func(string) ([]byte, error) { return data, nil })
+	for _, u := range []string{"a", "b"} {
+		c1.Fetch(u)
+	}
+	old := time.Now().Add(-time.Hour)
+	os.Chtimes(c1.path("a"), old, old)
+
+	// Новый запуск с лимитом на два файла: третий вытесняет "a", хотя
+	// этот экземпляр её не записывал.
+	c2 := New(dir, size*2+size/2, func(string) ([]byte, error) { return data, nil })
+	if _, err := c2.Fetch("c"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(c2.path("a")); err == nil {
+		t.Fatal("файлы прошлого запуска должны учитываться в лимите")
+	}
+}

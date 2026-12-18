@@ -3,6 +3,7 @@ package domain
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // isMentionRune — допустимый символ внутри логина/отображаемого имени
@@ -20,29 +21,46 @@ func isMentionRune(r rune) bool {
 // именно один из этих двух вариантов. Пустой viewer.Login (до входа
 // или пока viewer ещё не выставлен) — сигнал "сравнивать не с чем",
 // сообщение никогда не считается упоминанием.
+//
+// Текст проходится посимвольно, без разбиения на слова: "@" считается
+// началом упоминания в начале текста или после любого символа, который
+// не может быть частью ника (пробел, запятая, скобка, кавычка…), а ник —
+// это все идущие за ним символы ника подряд. Так находятся
+// "@ivan,@petr", "(@ivan)", "«@ivan»" и "@ivan's", а "text@ivan" (почта
+// и т.п.) — нет. Вызывается на каждое сообщение, поэтому без аллокаций.
 func IsMentioned(text string, viewer User) bool {
 	if viewer.Login == "" {
 		return false
 	}
 
-	for _, word := range strings.Fields(text) {
-		if !strings.HasPrefix(word, "@") {
+	prevIsName := false
+	for i := 0; i < len(text); {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		i += size
+
+		if r != '@' || prevIsName {
+			prevIsName = isMentionRune(r)
 			continue
 		}
-		// Обрезаем случайную пунктуацию по краям ("@логин," "@логин:" и
-		// т.п.) — просто хвостовой знак препинания в предложении не
-		// должен мешать сравнению.
-		name := strings.TrimFunc(word[len("@"):], func(r rune) bool {
-			return !isMentionRune(r)
-		})
-		if name == "" {
-			continue
+
+		start := i
+		for i < len(text) {
+			nr, nsize := utf8.DecodeRuneInString(text[i:])
+			if !isMentionRune(nr) {
+				break
+			}
+			i += nsize
 		}
-		if strings.EqualFold(name, viewer.Login) {
-			return true
-		}
-		if viewer.DisplayName != "" && strings.EqualFold(name, viewer.DisplayName) {
-			return true
+		if name := text[start:i]; name != "" {
+			if strings.EqualFold(name, viewer.Login) {
+				return true
+			}
+			if viewer.DisplayName != "" && strings.EqualFold(name, viewer.DisplayName) {
+				return true
+			}
+			prevIsName = true
+		} else {
+			prevIsName = false
 		}
 	}
 

@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/ioutil"
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 
 	"twixp/internal/app"
@@ -109,18 +111,8 @@ func (c *Client) getUser(query url.Values) (domain.User, error) {
 // пользователей (может быть меньше запрошенных — например, если
 // аккаунт удалён или заблокирован; пустой результат — не ошибка).
 func (c *Client) fetchUsers(query url.Values) ([]userDTO, error) {
-	resp, err := c.do("GET", "/users", query, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, decodeAPIError(resp)
-	}
-
 	var out usersResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := c.getJSON("/users", query, &out); err != nil {
 		return nil, err
 	}
 	return out.Data, nil
@@ -210,18 +202,9 @@ type followedStreamsResponse struct {
 }
 
 // getJSON — GET с разбором JSON-ответа в out; не-200 превращается в
-// ошибку API (decodeAPIError).
+// *APIError.
 func (c *Client) getJSON(path string, query url.Values, out interface{}) error {
-	resp, err := c.do("GET", path, query, nil)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return decodeAPIError(resp)
-	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	return c.call("GET", path, query, nil, http.StatusOK, out)
 }
 
 // fetchFollowedChannels листает Get Followed Channels (scope
@@ -536,18 +519,8 @@ type chatSettingsResponse struct {
 // (CreateChatSettingsSubscription). Права модератора не нужны:
 // без moderator_id Twitch отдаёт всё, кроме модераторских полей.
 func (c *Client) GetChatModes(broadcaster domain.Channel) (domain.ChatModes, error) {
-	resp, err := c.do("GET", "/chat/settings", url.Values{"broadcaster_id": {broadcaster.ID}}, nil)
-	if err != nil {
-		return domain.ChatModes{}, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return domain.ChatModes{}, decodeAPIError(resp)
-	}
-
 	var out chatSettingsResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := c.getJSON("/chat/settings", url.Values{"broadcaster_id": {broadcaster.ID}}, &out); err != nil {
 		return domain.ChatModes{}, err
 	}
 	if len(out.Data) == 0 {
@@ -590,18 +563,8 @@ func (c *Client) createChatSubscription(subType, sessionID string, broadcaster d
 		return "", err
 	}
 
-	resp, err := c.do("POST", "/eventsub/subscriptions", nil, data)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusAccepted {
-		return "", decodeAPIError(resp)
-	}
-
 	var out createSubscriptionResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := c.call("POST", "/eventsub/subscriptions", nil, data, http.StatusAccepted, &out); err != nil {
 		return "", err
 	}
 	if len(out.Data) == 0 {
@@ -613,17 +576,7 @@ func (c *Client) createChatSubscription(subType, sessionID string, broadcaster d
 
 // DeleteSubscription удаляет ранее созданную EventSub-подписку.
 func (c *Client) DeleteSubscription(subscriptionID string) error {
-	resp, err := c.do("DELETE", "/eventsub/subscriptions", url.Values{"id": {subscriptionID}}, nil)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusNoContent {
-		return decodeAPIError(resp)
-	}
-
-	return nil
+	return c.call("DELETE", "/eventsub/subscriptions", url.Values{"id": {subscriptionID}}, nil, http.StatusNoContent, nil)
 }
 
 type badgesResponse struct {
@@ -661,18 +614,8 @@ func (c *Client) ChannelBadges(channel domain.Channel) (map[domain.Badge]string,
 }
 
 func (c *Client) fetchBadges(path string, query url.Values) (map[domain.Badge]string, error) {
-	resp, err := c.do("GET", path, query, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, decodeAPIError(resp)
-	}
-
 	var out badgesResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := c.getJSON(path, query, &out); err != nil {
 		return nil, err
 	}
 
@@ -712,23 +655,13 @@ func (c *Client) Send(channel domain.Channel, text string, replyToMessageID stri
 		return err
 	}
 
-	resp, err := c.do("POST", "/chat/messages", nil, data)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return decodeAPIError(resp)
-	}
-
 	// 200 OK тут ещё не значит "сообщение реально появилось в чате" —
 	// см. комментарий у sendMessageResponse. Отдельно от обычных
-	// HTTP-ошибок (decodeAPIError выше): это не сбой запроса, а
+	// HTTP-ошибок (*APIError из call): это не сбой запроса, а
 	// содержательный ответ "запрос принят, но отправить отказались".
 	var out sendMessageResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return fmt.Errorf("decode send response: %v", err)
+	if err := c.call("POST", "/chat/messages", nil, data, http.StatusOK, &out); err != nil {
+		return err
 	}
 	if len(out.Data) == 0 {
 		return fmt.Errorf("helix: пустой ответ на отправку сообщения")
@@ -748,40 +681,80 @@ func (c *Client) Send(channel domain.Channel, text string, replyToMessageID stri
 	return nil
 }
 
-// do выполняет один HTTP-запрос к Helix с текущим токеном и, если
-// Twitch ответил живым 401, один раз (не более) принудительно
-// обновляет токен через InvalidateToken и повторяет запрос заново.
-// body передаётся как готовый []byte (не io.Reader), потому что при
-// повторе тело нужно прочитать второй раз — nil для запросов без
-// тела (GET/DELETE).
+// call выполняет запрос через do и проверяет ответ: статус, отличный от
+// want, превращается в *APIError; при out != nil тело (не больше
+// maxBodyBytes) разбирается как JSON в out. Тело ответа всегда
+// дочитывается и закрывается.
+func (c *Client) call(method, path string, query url.Values, body []byte, want int, out interface{}) error {
+	resp, err := c.do(method, path, query, body)
+	if err != nil {
+		return err
+	}
+	defer drainAndClose(resp)
+
+	if resp.StatusCode != want {
+		return readAPIError(resp)
+	}
+	if out == nil {
+		return nil
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(out); err != nil {
+		return fmt.Errorf("helix: разобрать ответ %s: %v", path, err)
+	}
+	return nil
+}
+
+// do выполняет HTTP-запрос к Helix с текущим токеном. Повторяет его не
+// больше одного раза на каждый из двух случаев:
 //
-// Ровно один повтор и только на 401 — намеренно: это не универсальный
-// retry/backoff на сетевые сбои или 429/5xx, только конкретный случай
-// "токен на вид рабочий, а сервер его не принял".
+//   - живой 401 — токен на вид рабочий, а сервер его не принял:
+//     InvalidateToken, новый токен, повтор;
+//   - 429 — исчерпан лимит запросов: ждём до Ratelimit-Reset (не дольше
+//     maxRateLimitWait) и повторяем.
+//
+// Это не универсальный retry: сетевые сбои и 5xx возвращаются сразу,
+// решать, повторять ли, — вызывающему коду (по Temporary() у ошибки).
+// body передаётся как готовый []byte (не io.Reader), потому что при
+// повторе тело нужно отправить второй раз — nil для запросов без тела
+// (GET/DELETE).
+//
+// Ошибка сети возвращается обёрнутой (Temporary() == true), ошибка
+// получения токена — тоже обёрнутой, с Temporary() от исходной.
 func (c *Client) do(method, path string, query url.Values, body []byte) (*http.Response, error) {
 	tok, err := c.Token()
 	if err != nil {
-		return nil, fmt.Errorf("get token: %v", err)
+		return nil, &tokenError{what: "get token", err: err}
 	}
 
-	resp, err := c.doOnce(method, path, query, tok, body)
-	if err != nil {
-		return nil, err
+	retried401, retried429 := false, false
+	for {
+		resp, err := c.doOnce(method, path, query, tok, body)
+		if err != nil {
+			return nil, &netError{err: err}
+		}
+
+		switch {
+		case resp.StatusCode == http.StatusUnauthorized && c.InvalidateToken != nil && !retried401:
+			retried401 = true
+			drainAndClose(resp)
+			c.InvalidateToken(tok)
+
+			tok, err = c.Token()
+			if err != nil {
+				return nil, &tokenError{what: "get token after 401", err: err}
+			}
+
+		case resp.StatusCode == http.StatusTooManyRequests && !retried429:
+			retried429 = true
+			wait := rateLimitWait(resp.Header, now())
+			drainAndClose(resp)
+			log.Printf("helix: %s %s — 429, повтор через %v", method, path, wait)
+			sleep(wait)
+
+		default:
+			return resp, nil
+		}
 	}
-
-	if resp.StatusCode != http.StatusUnauthorized || c.InvalidateToken == nil {
-		return resp, nil
-	}
-
-	resp.Body.Close()
-	c.InvalidateToken(tok)
-
-	tok, err = c.Token()
-	if err != nil {
-		return nil, fmt.Errorf("get token after 401: %v", err)
-	}
-
-	return c.doOnce(method, path, query, tok, body)
 }
 
 func (c *Client) doOnce(method, path string, query url.Values, tok domain.Token, body []byte) (*http.Response, error) {
@@ -809,14 +782,127 @@ func (c *Client) doOnce(method, path string, query url.Values, tok domain.Token,
 	return c.HTTP.Do(req)
 }
 
-func decodeAPIError(resp *http.Response) error {
-	var apiErr apiError
-	json.NewDecoder(resp.Body).Decode(&apiErr)
-	if apiErr.Message != "" {
-		return fmt.Errorf("helix: status %d: %s", resp.StatusCode, apiErr.Message)
+const (
+	// maxBodyBytes — потолок чтения тела ответа Helix. Настоящие ответы
+	// на порядки меньше (самый большой — каталог бейджей, десятки
+	// килобайт); потолок защищает слабую машину от неожиданно огромного
+	// ответа (ошибка прокси, сбой на стороне сервера).
+	maxBodyBytes = 1 << 20
+
+	// maxRateLimitWait — дольше этого не ждём сброса лимита перед
+	// повтором: вызывающий код (часто — окно, ждущее ответа) не должен
+	// висеть минуту; если лимит не сбросился, пусть решает сам.
+	maxRateLimitWait = 5 * time.Second
+
+	// defaultRateLimitWait — пауза при 429 без понятного Ratelimit-Reset.
+	defaultRateLimitWait = time.Second
+)
+
+// sleep/now — переменные ради тестов (429 без настоящего ожидания).
+var (
+	sleep = time.Sleep
+	now   = time.Now
+)
+
+// rateLimitWait — сколько ждать перед повтором после 429: до момента из
+// заголовка Ratelimit-Reset (Unix-время в секундах, когда корзина
+// запросов снова наполнится), но не дольше maxRateLimitWait.
+func rateLimitWait(h http.Header, at time.Time) time.Duration {
+	reset, err := strconv.ParseInt(h.Get("Ratelimit-Reset"), 10, 64)
+	if err != nil {
+		return defaultRateLimitWait
 	}
-	return fmt.Errorf("helix: unexpected status %d", resp.StatusCode)
+	wait := time.Unix(reset, 0).Sub(at)
+	if wait < 0 {
+		return 0
+	}
+	if wait > maxRateLimitWait {
+		return maxRateLimitWait
+	}
+	return wait
 }
+
+// drainAndClose дочитывает (в пределах maxBodyBytes) и закрывает тело
+// ответа: так соединение возвращается в пул keep-alive, а не рвётся.
+func drainAndClose(resp *http.Response) {
+	io.Copy(ioutil.Discard, io.LimitReader(resp.Body, maxBodyBytes))
+	resp.Body.Close()
+}
+
+// APIError — ответ Helix с неожиданным HTTP-статусом (любой статус, кроме
+// ожидаемого успешного). Вызывающий код различает ошибки по методам, не
+// импортируя helix: HTTPStatus() — код ответа, Temporary() — стоит ли
+// повторить позже.
+type APIError struct {
+	Status  int    // HTTP-статус ответа
+	Message string // поле message из тела ответа Twitch, если было
+}
+
+func (e *APIError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("helix: status %d: %s", e.Status, e.Message)
+	}
+	return fmt.Sprintf("helix: unexpected status %d", e.Status)
+}
+
+// HTTPStatus возвращает HTTP-статус ответа.
+func (e *APIError) HTTPStatus() int { return e.Status }
+
+// Temporary сообщает, что запрос имеет смысл повторить позже: лимит
+// запросов (429) или сбой на стороне Twitch (5xx). Остальные статусы
+// (400, 401, 403, 404, 409…) повтором не исправить.
+func (e *APIError) Temporary() bool {
+	return e.Status == http.StatusTooManyRequests || e.Status >= 500
+}
+
+// AuthRequired сообщает, что Twitch не принял токен (401) — даже после
+// обновления (см. Client.do): нужна повторная авторизация, а не повод
+// считать неисправным то, к чему был запрос.
+func (e *APIError) AuthRequired() bool { return e.Status == http.StatusUnauthorized }
+
+// readAPIError собирает *APIError из ответа (тело — не больше
+// maxBodyBytes; нечитаемое тело — не повод терять статус).
+func readAPIError(resp *http.Response) error {
+	var body apiError
+	json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(&body)
+	return &APIError{Status: resp.StatusCode, Message: body.Message}
+}
+
+// netError — запрос не дошёл до ответа: нет сети, DNS, таймаут, обрыв
+// TLS. Всегда временная: повтор через какое-то время может пройти, а
+// закрывать из-за пропавшей сети что-либо насовсем нельзя.
+type netError struct{ err error }
+
+func (e *netError) Error() string   { return e.err.Error() }
+func (e *netError) Temporary() bool { return true }
+
+// Timeout — как у исходной ошибки (net.Error), если она умеет.
+func (e *netError) Timeout() bool {
+	t, ok := e.err.(interface{ Timeout() bool })
+	return ok && t.Timeout()
+}
+
+// tokenError — не удалось получить токен для запроса. Временная, если
+// временна исходная причина: app.ErrAuthUnavailable (нет связи с
+// сервером авторизации) или ошибка с Temporary() == true.
+type tokenError struct {
+	what string
+	err  error
+}
+
+func (e *tokenError) Error() string { return e.what + ": " + e.err.Error() }
+
+func (e *tokenError) Temporary() bool {
+	if e.err == app.ErrAuthUnavailable {
+		return true
+	}
+	t, ok := e.err.(interface{ Temporary() bool })
+	return ok && t.Temporary()
+}
+
+// AuthRequired — токена нет и не временно (например, refresh-токен отозван
+// или протух, app.ErrNoReusableToken): нужна повторная авторизация.
+func (e *tokenError) AuthRequired() bool { return !e.Temporary() }
 
 // Компиляционная проверка: Client действительно реализует app.ChatSender.
 var _ app.ChatSender = (*Client)(nil)

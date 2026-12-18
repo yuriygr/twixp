@@ -8,7 +8,7 @@
 // Container хранит то, что живёт весь процесс (журнал, хранилище, кэш
 // картинок, авторизация); то, что появляется только после входа в Twitch
 // (Helix-клиент, EventSub-хаб, ChatWorkspace), строится методом SignIn (см.
-// session.go).
+// session.go) и закрывается вместе с контейнером.
 //
 // Container не раздаёт свои поля: окно видит его только как узкий
 // интерфейс ui.Backend (6 методов), а app и ui внутри получают лишь
@@ -21,6 +21,7 @@ import (
 	"image"
 	"log"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"twixp/internal/app"
@@ -66,6 +67,12 @@ type Container struct {
 	dataDir string
 
 	cleanup lifecycle.Stack
+
+	// signInMu защищает signInBusy/signedIn — защиту от повторного SignIn
+	// (см. ErrAlreadySignedIn).
+	signInMu   sync.Mutex
+	signInBusy bool
+	signedIn   bool
 
 	instance *singleinstance.Guard
 	store    *store.Store
@@ -155,8 +162,10 @@ func (c *Container) openStore() *store.Store {
 	return s
 }
 
-// Close освобождает всё, что открыто в New, в обратном порядке. Вызывать
-// через defer в main.
+// Close освобождает всё, что открыто в New и в SignIn (сессию чатов), в
+// обратном порядке. Вызывать через defer в main. Безопасен до SignIn и
+// повторно; сессия, созданная SignIn уже после Close, закрывается сразу же
+// (см. lifecycle.Stack.Add).
 func (c *Container) Close() error {
 	return c.cleanup.Close()
 }

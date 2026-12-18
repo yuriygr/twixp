@@ -55,19 +55,26 @@ func (f FollowedChannel) ListLabel() string {
 	return "● " + f.Title() + " — " + details
 }
 
-// formatViewers — "123", "1,2 тыс.", "15 тыс.": тысячи с одним знаком
+// formatViewers — "123", "1,2 тыс.", "15 тыс.", "1,5 млн": один знак
 // после запятой, без хвостового ",0".
 func formatViewers(n int) string {
-	if n < 1000 {
+	switch {
+	case n < 1000:
 		return fmt.Sprint(n)
+	case n < 1000000:
+		return formatTenths(n/100, "тыс.") // 1234 → 12 десятых тысячи
+	default:
+		return formatTenths(n/100000, "млн")
 	}
+}
 
-	tenths := n / 100 // 1234 → 12 десятых тысячи
+// formatTenths — "12 тыс." для tenths=120 и "1,2 тыс." для tenths=12.
+func formatTenths(tenths int, unit string) string {
 	whole, frac := tenths/10, tenths%10
 	if frac == 0 {
-		return fmt.Sprintf("%d тыс.", whole)
+		return fmt.Sprintf("%d %s", whole, unit)
 	}
-	return fmt.Sprintf("%d,%d тыс.", whole, frac)
+	return fmt.Sprintf("%d,%d %s", whole, frac, unit)
 }
 
 // MergeFollowed собирает единый список: все каналы из подписок, у тех, чья
@@ -78,17 +85,32 @@ func formatViewers(n int) string {
 // Трансляции каналов, которых нет в followed (список подписок мог
 // оборваться на лимите страниц), добавляются тоже — иначе человек не
 // увидел бы канал, который прямо сейчас в эфире.
+//
+// Повторы одного ID (страницы ответа Twitch могут сдвинуться, пока мы их
+// листаем) схлопываются: остаётся первое вхождение. Записи без ID не
+// схлопываются и ни с чем не сопоставляются — по пустому ключу нельзя
+// понять, один это канал или разные.
 func MergeFollowed(followed []Channel, live []LiveStream) []FollowedChannel {
 	liveByID := make(map[string]LiveStream, len(live))
 	for _, s := range live {
-		liveByID[s.UserID] = s
+		if s.UserID == "" {
+			continue
+		}
+		if _, dup := liveByID[s.UserID]; !dup {
+			liveByID[s.UserID] = s
+		}
 	}
 
 	result := make([]FollowedChannel, 0, len(followed)+len(live))
-	seen := make(map[string]bool, len(followed))
+	seen := make(map[string]bool, len(followed)+len(live))
 
 	for _, ch := range followed {
-		seen[ch.ID] = true
+		if ch.ID != "" {
+			if seen[ch.ID] {
+				continue
+			}
+			seen[ch.ID] = true
+		}
 
 		item := FollowedChannel{Channel: ch}
 		if s, ok := liveByID[ch.ID]; ok {
@@ -98,10 +120,12 @@ func MergeFollowed(followed []Channel, live []LiveStream) []FollowedChannel {
 	}
 
 	for _, s := range live {
-		if seen[s.UserID] {
-			continue
+		if s.UserID != "" {
+			if seen[s.UserID] {
+				continue
+			}
+			seen[s.UserID] = true
 		}
-		seen[s.UserID] = true
 		result = append(result, FollowedChannel{
 			Channel: Channel{ID: s.UserID, Name: s.Login, DisplayName: s.DisplayName},
 			Live:    true,
@@ -110,18 +134,34 @@ func MergeFollowed(followed []Channel, live []LiveStream) []FollowedChannel {
 		})
 	}
 
-	sort.SliceStable(result, func(i, j int) bool {
-		a, b := result[i], result[j]
-		if a.Live != b.Live {
-			return a.Live
+	// Ключи сортировки в нижнем регистре считаются один раз на элемент, а
+	// не в каждом сравнении.
+	sorted := make([]followedSortItem, len(result))
+	for i, f := range result {
+		sorted[i] = followedSortItem{item: f, key: strings.ToLower(f.Title())}
+	}
+	sort.SliceStable(sorted, func(i, j int) bool {
+		a, b := sorted[i], sorted[j]
+		if a.item.Live != b.item.Live {
+			return a.item.Live
 		}
-		if a.Live && a.Viewers != b.Viewers {
-			return a.Viewers > b.Viewers
+		if a.item.Live && a.item.Viewers != b.item.Viewers {
+			return a.item.Viewers > b.item.Viewers
 		}
-		return strings.ToLower(a.Title()) < strings.ToLower(b.Title())
+		return a.key < b.key
 	})
+	for i := range sorted {
+		result[i] = sorted[i].item
+	}
 
 	return result
+}
+
+// followedSortItem — элемент списка вместе с заранее посчитанным ключом
+// сортировки по имени.
+type followedSortItem struct {
+	item FollowedChannel
+	key  string
 }
 
 // FilterFollowed оставляет в списке каналы, у которых логин или имя

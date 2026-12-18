@@ -22,21 +22,21 @@ import (
 // не что-то нарисованное вручную — внешний вид нативный для XP сам по
 // себе, без единой строчки собственной отрисовки.
 //
-// Клавиатурный фокус всегда остаётся на LineEdit (см.
-// chatPane.onInputTextChanged/onInputKeyDown) — сам попап никогда не
-// активируется (ShowWindow с SW_SHOWNOACTIVATE), иначе набор текста
-// прервался бы переключением фокуса. Навигация ↑/↓/Enter/Esc
-// перехватывается в chatPane.onInputKeyDown и лишь ОТРАЖАЕТСЯ в списке
-// через LB_SETCURSEL — самому попапу фокус для этого не нужен. Мышь же
-// работает независимо от фокуса (обычное поведение Windows, не наша
-// заслуга) — обрабатывается сабклассом WM_LBUTTONUP, тем же приёмом,
-// что и WM_VSCROLL/WM_ERASEBKGND в chatview.go: у "осиротевшего"
-// WS_POPUP-окна без обычного родителя нет гарантии, что
-// WM_COMMAND/LBN_SELCHANGE штатно долетит туда же, откуда его удобно
-// читать, — надёжнее забрать клик на себя напрямую.
+// Клавиатурный фокус всегда остаётся на LineEdit: попап никогда не
+// активируется — ни при показе (SW_SHOWNOACTIVATE), ни при клике
+// (WM_MOUSEACTIVATE → MA_NOACTIVATE). Навигация ↑/↓/Enter/Esc
+// перехватывается в chatPane.onInputKeyDown и лишь отражается в списке
+// через LB_SETCURSEL. Клик мышью обрабатывается в сабклассе на
+// WM_LBUTTONDOWN и в LISTBOX не передаётся: тот забрал бы фокус себе, поле
+// ввода получило бы WM_KILLFOCUS и закрыло попап раньше, чем выбор
+// применится.
 type mentionPopup struct {
 	hwnd     win.HWND
 	origProc uintptr
+	owner    win.HWND
+	// ownerRect — положение владельца в момент показа: если окно сдвинули,
+	// попап закрывается (см. ownerMoved).
+	ownerRect win.RECT
 
 	// items — те же самые варианты, что сейчас показаны в LISTBOX, в
 	// том же порядке (индекс LISTBOX == индекс здесь). Нужны, чтобы по
@@ -50,14 +50,14 @@ type mentionPopup struct {
 	onCommit func(domain.User)
 }
 
-// newMentionPopup создаёт (но не показывает) попап, привязанный к
-// owner — окну, при сворачивании/закрытии которого попап должен вести
-// себя так же (стандартное поведение WS_POPUP-окна с указанным
-// hWndParent — это делает Windows сама, без нашего участия). Вызывать
-// нужно один раз, когда уже есть настоящий hwnd главного окна (см.
-// chatPane.attachMentionPopup/chatpage.go) — раньше этого момента
-// owner ещё не существует.
-func newMentionPopup(owner win.HWND) *mentionPopup {
+// MA_NOACTIVATE — ответ на WM_MOUSEACTIVATE (нет в пиненном lxn/win).
+const maNoActivate = 3
+
+// newMentionPopup создаёт (но не показывает) попап, привязанный к owner —
+// при сворачивании владельца Windows прячет его сама. font — шрифт поля
+// ввода (без WM_SETFONT LISTBOX рисовал бы системным шрифтом); 0 —
+// оставить системный.
+func newMentionPopup(owner win.HWND, font win.HFONT) *mentionPopup {
 	className, err := syscall.UTF16PtrFromString("LISTBOX")
 	if err != nil {
 		return &mentionPopup{}
@@ -75,16 +75,19 @@ func newMentionPopup(owner win.HWND) *mentionPopup {
 		nil,
 	)
 
-	p := &mentionPopup{hwnd: hwnd}
+	p := &mentionPopup{hwnd: hwnd, owner: owner}
 	if hwnd != 0 {
+		if font != 0 {
+			win.SendMessage(hwnd, win.WM_SETFONT, uintptr(font), 0)
+		}
 		p.origProc = win.SetWindowLongPtr(hwnd, win.GWLP_WNDPROC, syscall.NewCallback(p.wndProc))
 	}
 	return p
 }
 
 // show заполняет список пунктами items и раскрывает попап от верхнего
-// края inputHwnd ВВЕРХ — в этом чате поле ввода стоит у самого низа
-// окна, снизу под ним показывать некуда.
+// края inputHwnd вверх (поле ввода внизу окна); если сверху не хватает
+// места на экране — вниз под полем.
 //
 // items — уже отфильтрованный и отсортированный список (см.
 // chatPane.matchChatters), сам попап никакой фильтрации не делает.
@@ -118,7 +121,7 @@ func (p *mentionPopup) show(inputHwnd win.HWND, items []domain.User, onCommit fu
 
 	rowHeight := int32(win.SendMessage(p.hwnd, win.LB_GETITEMHEIGHT, 0, 0))
 	if rowHeight <= 0 {
-		rowHeight = 18 // разумное значение по умолчанию, если LB_GETITEMHEIGHT почему-то не сработал
+		rowHeight = int32(dpiScale(18)) // если LB_GETITEMHEIGHT не сработал
 	}
 
 	const maxVisibleRows = 8
@@ -133,6 +136,13 @@ func (p *mentionPopup) show(inputHwnd win.HWND, items []domain.User, onCommit fu
 
 	x := inputRect.Left
 	y := inputRect.Top - height
+	if y < workAreaTop(inputHwnd) {
+		y = inputRect.Bottom
+	}
+
+	if p.owner != 0 {
+		win.GetWindowRect(p.owner, &p.ownerRect)
+	}
 
 	// HWND_TOP, не HWND_TOPMOST — попап должен быть НАД owner'ом (тем и
 	// хорош WS_POPUP + owner: сам прячется при сворачивании/деактивации
@@ -192,26 +202,56 @@ func (p *mentionPopup) commitSelected() {
 	p.onCommit(p.items[cur])
 }
 
-// wndProc — сабкласс попапа ради клика мышью по строке (см. комментарий
-// у mentionPopup про то, почему не полагаемся на штатный
-// WM_COMMAND/LBN_SELCHANGE). Всё остальное просто уходит в исходную
-// оконную процедуру без изменений.
+// ownerMoved — сдвинулся ли владелец с момента показа. Вызывается на
+// изменение положения главного окна: попап с абсолютными экранными
+// координатами остался бы висеть на старом месте.
+func (p *mentionPopup) ownerMoved() bool {
+	if p.owner == 0 || !p.visible() {
+		return false
+	}
+	var r win.RECT
+	if !win.GetWindowRect(p.owner, &r) {
+		return false
+	}
+	return r != p.ownerRect
+}
+
+// workAreaTop — верхняя граница рабочей области монитора, на котором
+// окно hwnd.
+func workAreaTop(hwnd win.HWND) int32 {
+	mon := win.MonitorFromWindow(hwnd, win.MONITOR_DEFAULTTONEAREST)
+	var mi win.MONITORINFO
+	mi.CbSize = uint32(unsafe.Sizeof(mi))
+	if mon == 0 || !win.GetMonitorInfo(mon, &mi) {
+		return 0
+	}
+	return mi.RcWork.Top
+}
+
+// wndProc — сабкласс попапа: не активироваться при клике и самим
+// обрабатывать выбор мышью (см. комментарий у mentionPopup). Остальное —
+// в исходную оконную процедуру.
 func (p *mentionPopup) wndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
-	if msg == win.WM_LBUTTONUP {
-		// lParam WM_LBUTTONUP уже упакован ровно так же, как ожидает
-		// LB_ITEMFROMPOINT (x в младшем слове, y в старшем, обе — координаты
-		// в клиентской области ЭТОГО ЖЕ окна) — можно передать как есть, без
-		// перепаковки.
+	switch msg {
+	case win.WM_MOUSEACTIVATE:
+		return maNoActivate
+
+	case win.WM_LBUTTONDOWN, win.WM_LBUTTONDBLCLK:
+		// lParam уже упакован так, как ждёт LB_ITEMFROMPOINT: x и y в
+		// клиентских координатах этого окна.
 		raw := uint32(win.SendMessage(hwnd, win.LB_ITEMFROMPOINT, 0, lParam))
 		idx := int(raw & 0xffff)
-		// Старший бит верхнего слова результата — "мимо всех строк"
-		// (клик вне списка), см. документацию LB_ITEMFROMPOINT на MSDN.
+		// Ненулевое старшее слово — точка вне строк списка.
 		outside := raw>>16 != 0
 
 		if !outside && idx >= 0 && idx < len(p.items) {
 			win.SendMessage(hwnd, win.LB_SETCURSEL, uintptr(idx), 0)
 			p.commitSelected()
 		}
+		return 0
+
+	case win.WM_LBUTTONUP:
+		return 0
 	}
 
 	return win.CallWindowProc(p.origProc, hwnd, msg, wParam, lParam)

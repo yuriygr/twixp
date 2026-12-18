@@ -193,7 +193,7 @@ func showChannelDialog(owner *walk.MainWindow, d channelDialogData) {
 		}()
 	}
 
-	dlg.Run()
+	runModal(owner, dlg)
 
 	life.finish()
 	avatar.dispose()

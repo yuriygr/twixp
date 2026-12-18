@@ -18,6 +18,18 @@ func TestIsMentioned(t *testing.T) {
 		{"обычное упоминание другого", "@someone_else привет", false},
 		{"без @ вообще — совпадение по имени не считается", "ivan привет", false},
 		{"пустой текст", "", false},
+		{"через запятую без пробела", "@petr,@ivan привет", true},
+		{"в скобках", "(@ivan)", true},
+		{"в ёлочках", "«@ivan»", true},
+		{"апостроф после ника", "@ivan's stream", true},
+		{"в конце текста", "привет @ivan", true},
+		{"после другого символа ника — не упоминание", "text@ivan", false},
+		{"двойная @", "@@ivan", true},
+		{"ник склеен с другим через @", "@petr@ivan", false},
+		{"только @", "@", false},
+		{"@ и пробел", "@ ivan", false},
+		{"кириллическое отображаемое имя", "@иван", false},
+		{"префикс ника — не совпадение", "@iva", false},
 	}
 
 	for _, tc := range tests {
@@ -27,6 +39,13 @@ func TestIsMentioned(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("кириллическое отображаемое имя", func(t *testing.T) {
+		v := User{Login: "ivan", DisplayName: "Иван"}
+		if !IsMentioned("(@ИВАН), привет", v) {
+			t.Error("ожидали упоминание по отображаемому имени без учёта регистра")
+		}
+	})
 
 	t.Run("viewer.Login пуст — никогда не совпадает", func(t *testing.T) {
 		if IsMentioned("@ivan привет", User{}) {

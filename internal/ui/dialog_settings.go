@@ -19,30 +19,16 @@ import (
 // Windows-приложений этой эпохи в принципе.
 //
 // current — то, что сейчас действует (см. MainWindow.settings), save —
-// куда персистить (см. store.Store.SaveSettings), apply — что сделать
-// с уже изменённым значением немедленно (см. MainWindow.applySettings).
-// apply вызывается после КАЖДОГО изменения любого переключателя, без
-// отдельной кнопки "Применить" и без Cancel, откатывающего изменения:
-// для диалога такого размера live-применение проще и нагляднее, чем
-// городить отдельное состояние "несохранённые изменения" — пользователь
-// сразу видит результат, не гадая, что случится после закрытия.
+// куда сохранить, apply — применить изменённое значение немедленно (см.
+// MainWindow.applySettings). Изменения применяются сразу, без кнопки
+// "Применить" и без отката, а на диск пишутся один раз — при закрытии
+// окна любым способом, если что-то поменялось.
 func showSettingsDialog(owner walk.Form, current domain.Settings, save SettingsSaver, apply func(domain.Settings)) {
-	settings := current // рабочая копия — мутируем её по ходу диалога, а не current вызывающего кода
+	settings := current // рабочая копия; диалог меняет только свои поля
 
-	// commit — общий хвост после изменения ЛЮБОГО поля: применить
-	// немедленно к виджетам и сохранить на диск. Не проверяет,
-	// действительно ли значение поменялось — вызовов немного, не в
-	// цикле, а сеттеры внутри apply (chatView.setShowTimestamps и т.п.)
-	// и так уже сами ничего не делают при повторном том же значении.
-	commit := func() {
-		apply(settings)
-		if save == nil {
-			return
-		}
-		if err := save(settings); err != nil {
-			log.Println("сохранить настройки:", err)
-		}
-	}
+	// commit применяет текущие значения к виджетам. Сеттеры внутри apply
+	// ничего не делают при неизменном значении.
+	commit := func() { apply(settings) }
 
 	var dlg *walk.Dialog
 	var closeBtn *walk.PushButton
@@ -127,18 +113,10 @@ func showSettingsDialog(owner walk.Form, current domain.Settings, save SettingsS
 						Decimals:  0,
 						Increment: 1,
 						Value:     float64(settings.FontSize),
-						// Только запоминаем значение — commit() (а
-						// значит и дорогой setFontSize →
-						// recomputeLayout, 500 MeasureText на большой
-						// истории) не зовём на каждое изменение: у
-						// NumberEdit в этой версии walk ValueChanged
-						// стреляет на КАЖДУЮ цифру набора (печатаете "1",
-						// потом "12" — событие два раза, с разными
-						// значениями), а не после того, как пользователь
-						// закончил. commit() зовём один раз чуть ниже,
-						// когда поле теряет фокус (см. FocusedChanged
-						// после Create) — и ещё раз, страховкой, прямо
-						// перед закрытием диалога (см. closeBtn).
+						// Только запоминаем: ValueChanged у NumberEdit
+						// приходит на каждую набранную цифру, а смена
+						// шрифта пересчитывает раскладку всей истории.
+						// Применяется при потере фокуса и при закрытии.
 						OnValueChanged: func() {
 							settings.FontSize = int(fontSize.Value())
 						},
@@ -146,22 +124,9 @@ func showSettingsDialog(owner walk.Form, current domain.Settings, save SettingsS
 				},
 			},
 			declarative.PushButton{
-				AssignTo: &closeBtn,
-				Text:     "Закрыть",
-				OnClicked: func() {
-					// commit(), а не просто dlg.Accept(): если
-					// пользователь дошёл до Enter прямо из NumberEdit,
-					// не переводя фокус (IsDialogMessage может отдать
-					// Enter дефолтной кнопке напрямую, без промежуточного
-					// WM_KILLFOCUS на поле) — FocusedChanged ниже не
-					// успеет сработать, и последнее набранное значение
-					// применится/сохранится только тут. Повторный вызов
-					// commit() с уже применённым значением ничего не
-					// стоит — все сеттеры внутри apply идемпотентны (см.
-					// комментарий выше).
-					commit()
-					dlg.Accept()
-				},
+				AssignTo:  &closeBtn,
+				Text:      "Закрыть",
+				OnClicked: func() { dlg.Accept() },
 			},
 		},
 	}).Create(owner)
@@ -170,29 +135,27 @@ func showSettingsDialog(owner walk.Form, current domain.Settings, save SettingsS
 		return
 	}
 
-	// FocusedChanged — не декларативное поле NumberEdit, вешаем уже
-	// после Create. commit() здесь — тот самый момент "пользователь
-	// закончил печатать", которого NumberEdit в этой версии walk не
-	// даёт напрямую (нет OnEditingFinished).
+	// Потеря фокуса полем размера — момент "закончил печатать" (у
+	// NumberEdit в этой версии walk нет OnEditingFinished).
 	fontSize.FocusedChanged().Attach(func() {
 		if !fontSize.Focused() {
 			commit()
 		}
 	})
 
-	// Крестик в заголовке окна — отдельный путь закрытия, идущий в
-	// обход closeBtn.OnClicked целиком: WM_CLOSE у walk.Dialog
-	// публикует именно Closing(), кнопку это не касается (см. vendor
-	// lxn/walk, form.go — case win.WM_CLOSE: fb.closingPublisher.
-	// Publish(...), про OnClicked там ни слова). Без этой подписки
-	// набранный, но не потерявший фокус FontSize терялся бы при
-	// закрытии крестиком — единственном пути, который не проходит ни
-	// через commit() у closeBtn, ни через FocusedChanged выше.
-	// Повторный commit() тут не вредит — все сеттеры внутри apply
-	// идемпотентны (см. её комментарий).
+	// Все пути закрытия (кнопка, Esc, крестик) идут через WM_CLOSE и
+	// Closing: применяем набранный, но не потерявший фокус размер шрифта и
+	// сохраняем один раз. Подписка раньше runModal — чтобы тот увидел уже
+	// применённое "поверх остальных окон".
 	dlg.Closing().Attach(func(canceled *bool, reason walk.CloseReason) {
 		commit()
+		if save == nil || settings == current {
+			return
+		}
+		if err := save(settings); err != nil {
+			log.Println("сохранить настройки:", err)
+		}
 	})
 
-	dlg.Run()
+	runModal(owner, dlg)
 }

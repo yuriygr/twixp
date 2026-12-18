@@ -37,6 +37,13 @@ const (
 	// staleTempAge — через сколько подвисший временный файл (остаток
 	// от падения посреди записи) считается мусором и удаляется.
 	staleTempAge = time.Hour
+
+	// maxPixels — потолок размера картинки в пикселях, проверяемый по
+	// заголовку ДО декодирования. Размер файла тут ничего не говорит:
+	// PNG 12000×12000 из одного цвета весит сотни килобайт, а в памяти
+	// занимает больше 500 МиБ — на 386 это фатальный OOM, который не
+	// перехватить. Настоящие аватарки Twitch — 300×300, бейджи — 72×72.
+	maxPixels = 1024 * 1024
 )
 
 // Downloader скачивает сырые байты картинки по URL.
@@ -77,7 +84,14 @@ type Cache struct {
 	maxBytes int64
 	download Downloader
 
-	pruneMu sync.Mutex
+	// mu охраняет учёт размера: total — суммарный размер файлов кэша,
+	// известный без обхода каталога; scanned — total уже посчитан полным
+	// обходом (делается один раз, при первой записи). Каталог обходится
+	// снова, только когда total превысил лимит.
+	mu      sync.Mutex
+	total   int64
+	scanned bool
+	scans   int // сколько раз обходили каталог (для тестов)
 }
 
 // New создаёт кэш в каталоге dir (создаётся при первой записи) с
@@ -104,7 +118,7 @@ func (c *Cache) Fetch(url string) (image.Image, error) {
 	p := c.path(url)
 
 	if data, err := ioutil.ReadFile(p); err == nil {
-		if img, _, derr := image.Decode(bytes.NewReader(data)); derr == nil {
+		if img, derr := decode(data); derr == nil {
 			// Отметка "использовалось сейчас" — по ней вытесняем самое
 			// давно не нужное.
 			now := time.Now()
@@ -112,7 +126,9 @@ func (c *Cache) Fetch(url string) (image.Image, error) {
 			return img, nil
 		}
 		log.Printf("imgcache: повреждённый файл кэша, перекачиваем: %s", filepath.Base(p))
-		os.Remove(p)
+		if os.Remove(p) == nil {
+			c.account(-int64(len(data)))
+		}
 	}
 
 	data, err := c.download(url)
@@ -122,7 +138,7 @@ func (c *Cache) Fetch(url string) (image.Image, error) {
 
 	// Декодируем ДО записи: в кэш попадает только то, что реально
 	// картинка (а не, скажем, HTML-страница с ошибкой от прокси).
-	img, _, err := image.Decode(bytes.NewReader(data))
+	img, err := decode(data)
 	if err != nil {
 		return nil, fmt.Errorf("декодировать: %v", err)
 	}
@@ -136,22 +152,58 @@ func (c *Cache) Fetch(url string) (image.Image, error) {
 		return img, nil
 	}
 
-	c.prune()
+	c.account(int64(len(data)))
 	return img, nil
 }
 
-// prune держит суммарный размер кэша в пределах maxBytes: удаляет
-// самые давно использованные файлы (по времени изменения, которое
-// Fetch обновляет при каждом чтении). Заодно убирает давно
-// оставшиеся временные файлы от прерванных записей.
-func (c *Cache) prune() {
-	c.pruneMu.Lock()
-	defer c.pruneMu.Unlock()
+// decode декодирует картинку, предварительно проверив по заголовку её
+// размер в пикселях (см. maxPixels).
+func decode(data []byte) (image.Image, error) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, fmt.Errorf("пустая картинка %d×%d", cfg.Width, cfg.Height)
+	}
+	if int64(cfg.Width)*int64(cfg.Height) > maxPixels {
+		return nil, fmt.Errorf("картинка %d×%d больше допустимого", cfg.Width, cfg.Height)
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	return img, err
+}
 
+// account учитывает изменение суммарного размера кэша на delta байт и,
+// если лимит превышен, вытесняет давние файлы. Первый вызов считает
+// размер полным обходом каталога (там могут лежать файлы прошлых
+// запусков); дальше обход нужен, только когда лимит превышен.
+func (c *Cache) account(delta int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if !c.scanned {
+		c.pruneLocked()
+		return
+	}
+	c.total += delta
+	if c.total > c.maxBytes {
+		c.pruneLocked()
+	}
+}
+
+// pruneLocked обходит каталог, пересчитывает c.total и держит
+// суммарный размер кэша в пределах maxBytes: удаляет самые давно
+// использованные файлы (по времени изменения, которое Fetch обновляет
+// при каждом чтении). Заодно убирает давно оставшиеся временные файлы
+// от прерванных записей. Вызывать под c.mu.
+func (c *Cache) pruneLocked() {
+	c.scans++
 	entries, err := ioutil.ReadDir(c.dir)
 	if err != nil {
 		return
 	}
+	c.scanned = true
+	c.total = 0
 
 	var files []os.FileInfo
 	var total int64
@@ -169,6 +221,7 @@ func (c *Cache) prune() {
 		total += e.Size()
 	}
 
+	c.total = total
 	if total <= c.maxBytes {
 		return
 	}
@@ -184,4 +237,5 @@ func (c *Cache) prune() {
 			total -= f.Size()
 		}
 	}
+	c.total = total
 }

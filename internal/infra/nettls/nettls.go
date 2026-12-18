@@ -6,19 +6,18 @@
 // правка для одного клиента (helix) не подхватилась другим
 // (device_flow), пока не потратили час на выяснение почему.
 //
-// Зачем вообще нужен свой RootCAs, а не пустой tls.Config{}: до Go
-// 1.18 crypto/tls на Windows не умел читать системное хранилище
-// сертификатов (x509.SystemCertPool() либо возвращал пустой пул, либо
-// ошибку — нативная поддержка появилась через 4 года после нашего
-// целевого Go 1.10.8). На чистой/старой Windows XP это означает, что
-// без явно заданного RootCAs у TLS-клиента нет вообще ни одного
-// доверенного корня — любое TLS-соединение обречено на
-// "certificate signed by unknown authority", независимо от сети и
-// от того, кто выпустил сертификат сервера. Та же болезнь у других
+// Зачем вообще нужен свой RootCAs, а не пустой tls.Config{}: при
+// RootCAs == nil Go на Windows (и 1.10.8, и новее) проверяет цепочку
+// сертификата через CryptoAPI, то есть по системному хранилищу корней.
+// На Windows XP это хранилище безнадёжно устарело: обновления корневых
+// сертификатов для XP давно не выходят, и современных корней (тех, от
+// которых выпущены сертификаты Twitch) в нём может не быть вовсе. Итог
+// — "certificate signed by unknown authority" независимо от сети и от
+// того, кто выпустил сертификат сервера. Та же болезнь у других
 // клиентов id.twitch.tv на похожих окружениях:
 // https://github.com/TwitchIO/TwitchIO/issues/270
 //
-// Поэтому корневые сертификаты зашиты прямо в бинарник (rootcerts.go)
+// Поэтому корневые сертификаты зашиты прямо в бинарник (rootserts.go)
 // — не полагаемся на ОС вовсе, работает одинаково что на XP, что на
 // маке, что на актуальной Windows.
 package nettls
@@ -53,16 +52,28 @@ func RootCAs() *x509.CertPool {
 	return rootCAsPool
 }
 
+// idleConnTimeout — сколько держать простаивающее keep-alive соединение.
+// Без ограничения оно висит, пока его не закроет сервер или NAT, и
+// следующий запрос после долгой паузы натыкается на мёртвый сокет.
+const idleConnTimeout = 90 * time.Second
+
 // HTTPTransport — общий *http.Transport для клиентов на базе
 // net/http (Helix, Device Code Flow). ServerName транспорт выставляет
 // сам по адресу каждого запроса — здесь его задавать не нужно (и
 // нельзя: один транспорт используется для разных хостов).
+//
+// Прокси берётся из переменных окружения HTTPS_PROXY/HTTP_PROXY/NO_PROXY
+// (http.ProxyFromEnvironment); системные настройки прокси Internet
+// Explorer этим не подхватываются.
 func HTTPTransport() *http.Transport {
 	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
 		TLSClientConfig: &tls.Config{
 			RootCAs:    RootCAs(),
 			MinVersion: tls.VersionTLS12,
 		},
+		TLSHandshakeTimeout: 10 * time.Second,
+		IdleConnTimeout:     idleConnTimeout,
 	}
 }
 

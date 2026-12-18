@@ -12,6 +12,9 @@ import (
 // (session_welcome/keepalive/reconnect), либо Event (notification).
 type eventSubEnvelope struct {
 	Metadata struct {
+		// MessageID — уникальный ID доставки. EventSub доставляет
+		// «как минимум один раз», по нему readLoop отбрасывает повторы.
+		MessageID        string `json:"message_id"`
 		MessageType      string `json:"message_type"`
 		MessageTimestamp string `json:"message_timestamp"`
 	} `json:"metadata"`
@@ -81,7 +84,10 @@ type eventSubEnvelope struct {
 			// "channel.chat.notification", см. Hub.dispatch) — Event выше
 			// общий на оба, различать нужно по этому полю, а не по
 			// содержимому.
-			Type      string `json:"type"`
+			Type string `json:"type"`
+			// ID — ID самой подписки: по нему отзыв (revocation)
+			// сопоставляется с конкретной подпиской канала.
+			ID        string `json:"id"`
 			Status    string `json:"status"`
 			Condition struct {
 				BroadcasterUserID string `json:"broadcaster_user_id"`

@@ -30,6 +30,7 @@ import (
 	_ "image/jpeg" // декодер для аватарок Twitch — регистрируется через image.Decode
 	_ "image/png"  // Twitch отдаёт и то, и другое в зависимости от аватарки
 	"log"
+	"time"
 
 	"github.com/lxn/walk"
 	"github.com/lxn/walk/declarative"
@@ -43,7 +44,7 @@ import (
 // публичную HTTPS-ссылку на CDN, токен не нужен. Используется для двух
 // разных вещей, которым обеим нужно ровно одно и то же ("скачать +
 // декодировать"): аватарки каналов в сайдбаре (см. AvatarURL) и иконки
-// бейджей в истории чата (см. chatPane.resolveBadge).
+// бейджей в истории чата (см. chatPane.ensureBadgeIcon).
 // UI-слою не нужно знать про net/http или infra/nettls напрямую —
 // composition root даёт готовую реализацию. Ресайз до нужного размера —
 // уже забота конкретного потребителя (см. toSidebarIcon в sidebar.go),
@@ -161,11 +162,23 @@ type MainWindow struct {
 	// сворачивания.
 	trayIcon *walk.NotifyIcon
 	// exiting — true, когда закрытие запрошено по-настоящему (пункт
-	// "Выход" в меню трея), а не крестиком окна — onWindowClosing
+	// "Закрыть" в меню трея), а не крестиком окна — onWindowClosing
 	// смотрит на этот флаг, чтобы отличить "спрятать в трей" от
 	// "действительно выйти", и во втором случае не перехватывать закрытие.
 	exiting bool
+
+	// done закрывается при выходе: останавливает фоновые повторы входа.
+	done     chan struct{}
+	shutdown bool
+
+	// signPage — показанная сейчас страница входа (nil — показана
+	// страница чата или ещё ничего). Только из UI-потока.
+	signPage *signInPage
 }
+
+// authRetryDelay — пауза между повторами входа, пока Twitch недоступен, а
+// токен сохранён (см. app.ErrAuthUnavailable).
+const authRetryDelay = 15 * time.Second
 
 // New строит окно (но не запускает событийный цикл — см. Run) вместе
 // с постоянным контейнером под страницы — сам контейнер ни разу не
@@ -178,6 +191,7 @@ func New(backend Backend) (*MainWindow, error) {
 		backend:      backend,
 		settings:     backend.LoadSettings(),
 		saveSettings: backend.SaveSettings,
+		done:         make(chan struct{}),
 	}
 	// Окно передаёт себя как приёмник событий сессии: backend узнаёт о нём
 	// только в момент входа, отдельного шага "присоединить окно" нет.
@@ -283,13 +297,20 @@ func (m *MainWindow) build() error {
 	// колесо мыши на уровне всего окна, а не конкретного виджета.
 	m.window.MouseWheel().Attach(m.onMouseWheel)
 
+	// Попап "@" стоит в экранных координатах — при перемещении окна
+	// закрываем его, а не оставляем висеть на старом месте.
+	m.window.BoundsChanged().Attach(func() {
+		if popup := m.chatPane.mentionPopup; popup != nil && popup.ownerMoved() {
+			m.chatPane.closeMentionPopup()
+		}
+	})
+
 	if err := m.setupTrayIcon(icon); err != nil {
 		// Не фатально — просто не будет сворачивания в трей, крестик
-		// закроет приложение как обычно, безо всякого трея.
+		// закроет приложение как обычно (onWindowClosing это учитывает).
 		log.Println("трей:", err)
-	} else {
-		m.window.Closing().Attach(m.onWindowClosing)
 	}
+	m.window.Closing().Attach(m.onWindowClosing)
 
 	return nil
 }
@@ -323,26 +344,9 @@ func (m *MainWindow) setupTrayIcon(icon *walk.Icon) error {
 	closeAction := walk.NewAction()
 	_ = closeAction.SetText("Закрыть")
 	closeAction.Triggered().Attach(func() {
-		// exiting — сигнал onWindowClosing не перехватывать это закрытие
-		// (см. комментарий у поля): без него Close() ниже просто спрятал
-		// бы окно ещё раз, и выйти из трея было бы вообще никак нельзя.
+		// exiting — сигнал onWindowClosing не прятать окно в трей, а
+		// пропустить закрытие (там же и остановка UI, см. shutdownUI).
 		m.exiting = true
-
-		// chatPane.Shutdown — реальное закрытие открытых чатов (HTTP
-		// DeleteSubscription на каждый канал в EventSub), а не просто
-		// "процесс убит, Twitch сам разберётся по таймауту". Раньше
-		// этого вызова не было вообще ни на одном пути выхода — до
-		// самого workspace.Close() дело никогда не доходило, и открытые
-		// подписки при каждом закрытии просто бросались недообработанными.
-		// До ni.Dispose()/window.Close() — не потому что порядок как-то
-		// повлиял бы на безопасность (Synchronize на уже разрушенном
-		// окне не паникует — тот же syncFuncs общий на процесс, см.
-		// vendor lxn/walk, form.go), а просто чтобы отписка успела
-		// закончиться, пока пользователь ещё видит, что что-то
-		// происходит, а не после того как весь UI уже исчез.
-		m.chatPane.Shutdown()
-
-		ni.Dispose() // иначе значок "призраком" повисит в трее до наведения мышью — мелкая, но известная болячка Windows-приложений, которые об этом забывают
 		m.window.Close()
 	})
 	if err := ni.ContextMenu().Actions().Add(closeAction); err != nil {
@@ -369,13 +373,13 @@ func (m *MainWindow) setupTrayIcon(icon *walk.Icon) error {
 
 // onWindowClosing перехватывает закрытие крестиком: вместо выхода
 // прячет окно и оставляет приложение работать в трее — EventSub
-// продолжает получать сообщения в фоне, и вся накопленная за сессию
-// история/список чаттеров для автодополнения/кэш бейджей никуда не
-// пропадают (сейчас всё это только в памяти процесса — см. известные
-// ограничения в README). exiting (пункт "Выход" в меню трея) — обходит
-// этот перехват, давая закрытию пройти по-настоящему.
+// продолжает получать сообщения в фоне, и накопленная за сессию история
+// никуда не пропадает. Если выходим по-настоящему (пункт "Закрыть" в
+// меню трея) или трея нет вовсе, закрытие проходит, а UI
+// останавливается (shutdownUI).
 func (m *MainWindow) onWindowClosing(canceled *bool, reason walk.CloseReason) {
-	if m.exiting {
+	if m.exiting || m.trayIcon == nil {
+		m.shutdownUI()
 		return
 	}
 
@@ -392,6 +396,26 @@ func (m *MainWindow) onWindowClosing(canceled *bool, reason walk.CloseReason) {
 			}
 		}
 		_ = m.trayIcon.ShowInfo("TwiXP", `Приложение продолжает работать в трее. Чтобы закрыть его полностью, кликните правой кнопкой по значку и выберите "Выход".`)
+	}
+}
+
+// shutdownUI останавливает UI перед выходом из цикла сообщений: фоновые
+// повторы входа, обработку событий чата, значок трея. Сеть здесь не
+// трогается — сессию, хаб и workspace закрывает composition root после
+// Run. Повторный вызов ничего не делает.
+func (m *MainWindow) shutdownUI() {
+	if m.shutdown {
+		return
+	}
+	m.shutdown = true
+	close(m.done)
+
+	m.chatPane.Shutdown()
+	m.window.SetVisible(false)
+	if m.trayIcon != nil {
+		// Иначе значок "призраком" висит в трее до наведения мыши.
+		m.trayIcon.Dispose()
+		m.trayIcon = nil
 	}
 }
 
@@ -447,11 +471,9 @@ func (m *MainWindow) applySettings(s domain.Settings) {
 	m.chatPane.setMentionAutocomplete(s.MentionAutocomplete)
 	m.sidebar.setShowAvatars(s.ShowChannelAvatars)
 
-	topmost := win.HWND_NOTOPMOST
-	if s.AlwaysOnTop {
-		topmost = win.HWND_TOPMOST
-	}
-	win.SetWindowPos(m.window.Handle(), topmost, 0, 0, 0, 0, win.SWP_NOMOVE|win.SWP_NOSIZE)
+	// Модальные окна walk снимает TOPMOST с владельца при закрытии —
+	// runModal возвращает его обратно (см. dialog_common.go).
+	setTopmost(m.window, s.AlwaysOnTop)
 }
 
 // onSettingsClicked открывает диалог настроек (см. settingsdialog.go) —
@@ -492,24 +514,14 @@ func (m *MainWindow) onMainWindowSizeChanged() {
 	m.wasMinimized = minimized
 }
 
-// onMouseWheel — единственная причина этого метода: Windows шлёт
-// WM_MOUSEWHEEL окну с ФОКУСОМ ВВОДА, а не тому, что под курсором (см.
-// MSDN, раздел Remarks у WM_MOUSEWHEEL — так исторически сложилось ещё
-// с 16-битных Windows). В этом приложении фокус почти всё время держит
-// поле ввода сообщения, а не chatView, — так что колесо мыши над
-// историей чата у chatView.onMouseWheel (см. chatview.go) само по себе
-// ни разу не сработает: событие достаётся полю ввода, которое его не
-// обрабатывает.
+// onMouseWheel: на XP WM_MOUSEWHEEL приходит окну с фокусом ввода (обычно
+// поле сообщения), а не тому, что под курсором. Необработанное колесо
+// DefWindowProc поднимает по цепочке родителей до MainWindow; здесь оно
+// отдаётся чату, если курсор над ним.
 //
-// Дальше начинает работать другая часть того же механизма: любое окно,
-// не обработавшее WM_MOUSEWHEEL, само передаёт его своему родителю
-// через DefWindowProc — так оно поднимается по цепочке родителей (поле
-// ввода → Composite-контейнеры → MainWindow), пока не найдётся то, что
-// его заберёт. MainWindow — вершина этой цепочки в нашем окне, сюда
-// сообщение долетает нетронутым, и здесь остаётся вручную решить,
-// относится ли оно к chatView (курсор сейчас над ним) — единственный
-// скроллящийся колесом виджет во всём приложении, второго такого места
-// пока нет и заводить общий "роутер" под это преждевременно.
+// Колесо, пришедшее прямо чату (фокус на нём, прокрутка неактивных окон
+// на Win7+, KatMouse), чат обрабатывает сам в своём сабклассе и дальше не
+// передаёт — поэтому двойной прокрутки нет.
 func (m *MainWindow) onMouseWheel(x, y int, button walk.MouseButton) {
 	widget := m.chatPane.chatWidget
 	if widget == nil {
@@ -576,25 +588,73 @@ func (m *MainWindow) redrawClientEdges() {
 // единственный реалистичный случай это баг в дереве виджетов, а не
 // внешние обстоятельства), показывать пустое окно бессмысленно,
 // приложение закрывается.
+//
+// Если Twitch недоступен, а токен сохранён (app.ErrAuthUnavailable),
+// страница входа показывается в режиме ожидания, а вход повторяется в
+// фоне каждые authRetryDelay, пока не получится или не придёт другая
+// ошибка.
 func (m *MainWindow) EnsureSignedIn() {
-	result, err := m.signIn(nil)
-	if err == nil {
+	for {
+		result, err := m.signIn(nil)
+		if err == nil {
+			m.window.Synchronize(func() {
+				if !m.shutdown {
+					m.applySignIn(result)
+				}
+			})
+			return
+		}
+
+		if err != app.ErrAuthUnavailable {
+			log.Println("тихий вход не удался:", err)
+			m.window.Synchronize(func() {
+				if m.shutdown {
+					return
+				}
+				m.setStatus("Не авторизован")
+				m.showSignInPage(false)
+			})
+			return
+		}
+
+		log.Println("вход: нет связи с Twitch, повтор через", authRetryDelay)
 		m.window.Synchronize(func() {
-			m.applySignIn(result)
+			if m.shutdown {
+				return
+			}
+			m.setStatus("Нет связи с Twitch, повторяем…")
+			m.showSignInPage(true)
 		})
-		return
+
+		select {
+		case <-m.done:
+			return
+		case <-time.After(authRetryDelay):
+		}
 	}
+}
 
-	log.Println("тихий вход не удался:", err)
-
-	m.window.Synchronize(func() {
-		m.setStatus("Не авторизован")
-
-		if err := m.pages.show(buildSignInPage(m.signIn, m.applySignIn)); err != nil {
+// showSignInPage показывает страницу входа (если она ещё не показана) в
+// обычном режиме или в режиме ожидания связи. Только из UI-потока.
+func (m *MainWindow) showSignInPage(waiting bool) {
+	if m.signPage == nil {
+		page := newSignInPage(m.signIn, m.applySignIn, m.onSignInUnavailable)
+		if err := m.pages.show(page.factory()); err != nil {
 			log.Println("построить страницу входа:", err)
 			m.window.Close()
+			return
 		}
-	})
+		m.signPage = page
+	}
+	m.signPage.setWaiting(waiting)
+}
+
+// onSignInUnavailable — интерактивный вход упёрся в недоступность Twitch
+// при сохранённом токене: переходим к фоновым повторам тихого входа.
+func (m *MainWindow) onSignInUnavailable() {
+	m.setStatus("Нет связи с Twitch, повторяем…")
+	m.showSignInPage(true)
+	go m.EnsureSignedIn()
 }
 
 // applySignIn переключает на страницу чата и подключает к ней
@@ -604,6 +664,7 @@ func (m *MainWindow) EnsureSignedIn() {
 // на которое опирается код: pageHost.show просто идемпотентно заменяет
 // текущую страницу, какая бы она ни была.
 func (m *MainWindow) applySignIn(result Session) {
+	m.signPage = nil
 	if err := m.pages.show(buildChatPage(m)); err != nil {
 		log.Println("построить страницу чата:", err)
 		m.window.Close()
@@ -622,17 +683,26 @@ func (m *MainWindow) applySignIn(result Session) {
 
 // ChannelClosed сообщает пользователю, что чат закрылся не по его
 // инициативе — отзыв подписки Twitch'ом или провал пересоздания подписки
-// после реконнекта (см. app.ChatSupervisor). Модальный диалог тут
-// оправдан (в отличие от обычных ошибок через logAndShowError) — это
-// не транзитная неполадка на фоне текущего действия пользователя, а
-// событие, которое стоит явно ему показать, даже если он сейчас
-// смотрит в другой чат. Безопасен для вызова из любой горутины.
+// после реконнекта (см. app.ChatSupervisor). Уведомление не модальное:
+// строка в статус-баре и баллон трея (заметен и при спрятанном окне).
+// Модальное окно останавливало бы чат, а при нескольких закрытых разом
+// каналах выстраивалось бы в очередь. Безопасен для вызова из любой
+// горутины.
 func (m *MainWindow) ChannelClosed(channel domain.Channel, reason string) {
 	m.window.Synchronize(func() {
+		if m.shutdown {
+			return
+		}
 		log.Printf("канал %s закрыт: %s", channel.Name, reason)
-		walk.MsgBox(m.window, "Чат закрыт",
-			fmt.Sprintf("%s: %s\r\n\r\nОткрыть заново можно через поле слева.", channel.DisplayName, reason),
-			walk.MsgBoxIconWarning)
+		name := channel.DisplayName
+		if name == "" {
+			name = channel.Name
+		}
+		m.setStatus(fmt.Sprintf("Чат %s закрыт: %s", name, reason))
+		if m.trayIcon != nil {
+			_ = m.trayIcon.ShowWarning("Чат закрыт",
+				fmt.Sprintf("%s: %s\r\nОткрыть заново можно кнопкой \"Добавить канал\".", name, reason))
+		}
 		m.sidebar.reload()
 	})
 }
@@ -646,6 +716,11 @@ func (m *MainWindow) ChannelClosed(channel domain.Channel, reason string) {
 func (m *MainWindow) ChannelsChanged() {
 	m.window.Synchronize(func() {
 		m.sidebar.refreshChannels()
+		// Без открытых чатов хаб не держит соединение и о его состоянии не
+		// сообщает — иначе в статус-баре так и висело бы «Переподключение...».
+		if m.sidebar.session != nil && len(m.sidebar.session.Workspace.List()) == 0 {
+			_ = m.connectionStatusItem.SetText("")
+		}
 	})
 }
 
@@ -663,6 +738,26 @@ func (m *MainWindow) logAndShowError(err error) {
 
 func (m *MainWindow) setStatus(text string) {
 	_ = m.statusItem.SetText(text)
+}
+
+// authExpiredText — что показать, когда Twitch перестал принимать токен
+// посреди сессии. Повторного входа без перезапуска нет сознательно:
+// сессия чатов собирается один раз на процесс (см. bootstrap.SignIn).
+const authExpiredText = "Сессия Twitch истекла — перезапустите приложение и войдите заново"
+
+// AuthRequired сообщает, что Twitch больше не принимает токен (отозван
+// или протух refresh-токен): каналы сохранены, но подписки на них не
+// создаются (см. app.ChatSupervisor.AuthRequired). Безопасен для вызова
+// из любой горутины.
+func (m *MainWindow) AuthRequired() {
+	m.window.Synchronize(func() {
+		if m.shutdown {
+			return
+		}
+		log.Println("Twitch не принимает токен: нужен повторный вход")
+		m.setStatus(authExpiredText)
+		_ = m.connectionStatusItem.SetText(authExpiredText)
+	})
 }
 
 // ConnectionChanged обновляет статус соединения EventSub в статус-баре

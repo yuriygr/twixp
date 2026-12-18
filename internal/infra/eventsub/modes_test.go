@@ -79,7 +79,7 @@ func TestDecodeChatSettingsUpdateAllOff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if modes.Any() {
+	if len(modes.Labels()) > 0 {
 		t.Fatalf("null-длительности и выключенные режимы: %+v", modes)
 	}
 }
@@ -104,7 +104,8 @@ func (f fakeSubs) GetChatModes(domain.Channel) (domain.ChatModes, error) { retur
 func newTestHub(subs SubscriptionManager) (*Hub, *channelState) {
 	ch := domain.Channel{ID: "1337", Name: "cool_user"}
 	state := &channelState{channel: ch, modes: make(chan domain.ChatModes, messageBufferSize)}
-	h := &Hub{subs: subs, channels: map[string]*channelState{ch.ID: state}}
+	h := NewHub(subs, domain.User{})
+	h.channels[ch.ID] = state
 	return h, state
 }
 
@@ -175,7 +176,7 @@ func TestInitialModesAfterChannelDroppedIsSafe(t *testing.T) {
 	state.messages = make(chan domain.ChatMessage)
 	state.deletions = make(chan domain.MessageDeletion)
 
-	h.dropChannel(state.channel.ID) // закрывает state.modes
+	h.dropState(state) // закрывает state.modes
 
 	h.loadInitialModes(state) // не должно паниковать записью в закрытый канал
 }
