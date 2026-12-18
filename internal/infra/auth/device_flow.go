@@ -59,6 +59,16 @@ type deviceCodeResponse struct {
 	VerificationURI string `json:"verification_uri"`
 }
 
+// toDomain — что показать пользователю; срок считается от now по
+// expires_in (без него — неизвестен).
+func (dc *deviceCodeResponse) toDomain(now time.Time) domain.DeviceCode {
+	code := domain.DeviceCode{UserCode: dc.UserCode, VerificationURI: dc.VerificationURI}
+	if dc.ExpiresIn > 0 {
+		code.ExpiresAt = now.Add(time.Duration(dc.ExpiresIn) * time.Second)
+	}
+	return code
+}
+
 type tokenResponse struct {
 	AccessToken  string   `json:"access_token"`
 	RefreshToken string   `json:"refresh_token"`
@@ -176,8 +186,8 @@ func (f *DeviceFlow) postForm(ctx context.Context, targetURL string, form url.Va
 // Authorize реализует app.AuthFlow. ctx позволяет прервать долгий
 // (до нескольких минут — pollForToken ждёт, пока пользователь введёт
 // код или истечёт таймаут Twitch) цикл опроса снаружи — см.
-// AuthService.Logout, который отменяет его при выходе.
-func (f *DeviceFlow) Authorize(ctx context.Context, onPrompt func(userCode, verificationURI string)) (domain.Token, error) {
+// AuthService.CancelAuthorize и AuthService.Logout.
+func (f *DeviceFlow) Authorize(ctx context.Context, onPrompt func(domain.DeviceCode)) (domain.Token, error) {
 	log.Println("device flow: запрашиваю device code у", f.DeviceCodeURL)
 	dc, err := f.requestDeviceCode(ctx)
 	if err != nil {
@@ -187,7 +197,7 @@ func (f *DeviceFlow) Authorize(ctx context.Context, onPrompt func(userCode, veri
 	log.Println("device flow: device code получен, user_code =", dc.UserCode)
 
 	if onPrompt != nil {
-		onPrompt(dc.UserCode, dc.VerificationURI)
+		onPrompt(dc.toDomain(time.Now()))
 	}
 
 	tok, err := f.pollForToken(ctx, dc)

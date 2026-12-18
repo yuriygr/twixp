@@ -89,13 +89,13 @@ func (r *authRefresher) count() int {
 }
 
 // authFlowFunc — AuthFlow из функции.
-type authFlowFunc func(ctx context.Context, onPrompt func(string, string)) (domain.Token, error)
+type authFlowFunc func(ctx context.Context, onPrompt func(domain.DeviceCode)) (domain.Token, error)
 
-func (f authFlowFunc) Authorize(ctx context.Context, onPrompt func(string, string)) (domain.Token, error) {
+func (f authFlowFunc) Authorize(ctx context.Context, onPrompt func(domain.DeviceCode)) (domain.Token, error) {
 	return f(ctx, onPrompt)
 }
 
-var noFlow = authFlowFunc(func(context.Context, func(string, string)) (domain.Token, error) {
+var noFlow = authFlowFunc(func(context.Context, func(domain.DeviceCode)) (domain.Token, error) {
 	return domain.Token{}, errors.New("интерактивный вход не ожидался")
 })
 
@@ -110,7 +110,7 @@ func expiredToken() *domain.Token {
 	return &domain.Token{AccessToken: "old", RefreshToken: "rt-old", ExpiresAt: time.Now().Add(-time.Minute)}
 }
 
-func prompt(string, string) {}
+func prompt(domain.DeviceCode) {}
 
 func TestValidTokenReused(t *testing.T) {
 	tok := &domain.Token{AccessToken: "a", RefreshToken: "r", ExpiresAt: time.Now().Add(time.Hour)}
@@ -181,7 +181,7 @@ func TestTemporaryRefreshFailureIsUnavailable(t *testing.T) {
 	store := &authStore{tok: expiredToken()}
 	ref := &authRefresher{err: refreshFailure{temporary: true}}
 	authorized := false
-	flow := authFlowFunc(func(context.Context, func(string, string)) (domain.Token, error) {
+	flow := authFlowFunc(func(context.Context, func(domain.DeviceCode)) (domain.Token, error) {
 		authorized = true
 		return domain.Token{}, errors.New("не должен вызываться")
 	})
@@ -242,7 +242,7 @@ func TestInvalidGrantClearsToken(t *testing.T) {
 	store := &authStore{tok: expiredToken()}
 	ref := &authRefresher{err: refreshFailure{invalidGrant: true}}
 	authorized := 0
-	flow := authFlowFunc(func(context.Context, func(string, string)) (domain.Token, error) {
+	flow := authFlowFunc(func(context.Context, func(domain.DeviceCode)) (domain.Token, error) {
 		authorized++
 		return domain.Token{AccessToken: "fresh", RefreshToken: "rt-fresh"}, nil
 	})
@@ -309,7 +309,7 @@ func TestMarkInvalidByValue(t *testing.T) {
 func TestAuthorizeDoesNotBlockSilentCallers(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
-	flow := authFlowFunc(func(ctx context.Context, _ func(string, string)) (domain.Token, error) {
+	flow := authFlowFunc(func(ctx context.Context, _ func(domain.DeviceCode)) (domain.Token, error) {
 		close(started)
 		<-release
 		return domain.Token{AccessToken: "fresh"}, nil
@@ -353,7 +353,7 @@ func TestSecondInteractiveCallerWaits(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	calls := 0
-	flow := authFlowFunc(func(ctx context.Context, _ func(string, string)) (domain.Token, error) {
+	flow := authFlowFunc(func(ctx context.Context, _ func(domain.DeviceCode)) (domain.Token, error) {
 		calls++
 		close(started)
 		<-release
@@ -387,7 +387,7 @@ func TestSecondInteractiveCallerWaits(t *testing.T) {
 func TestLogoutCancelsAuthorize(t *testing.T) {
 	started := make(chan struct{})
 	finish := make(chan struct{})
-	flow := authFlowFunc(func(ctx context.Context, _ func(string, string)) (domain.Token, error) {
+	flow := authFlowFunc(func(ctx context.Context, _ func(domain.DeviceCode)) (domain.Token, error) {
 		close(started)
 		<-ctx.Done()
 		<-finish
@@ -416,11 +416,56 @@ func TestLogoutCancelsAuthorize(t *testing.T) {
 	}
 	close(finish)
 
-	if err := <-done; err == nil {
-		t.Fatal("вход, отменённый выходом, должен вернуть ошибку")
+	if err := <-done; err != ErrAuthCanceled {
+		t.Fatalf("вход, отменённый выходом: %v, ожидалась ErrAuthCanceled", err)
 	}
 	if store.current() != nil {
 		t.Fatal("токен входа, отменённого выходом, сохранять нельзя")
+	}
+}
+
+// «Отмена» на странице входа прерывает ожидание кода, не трогая
+// сохранённый токен, и следующий вход начинается заново.
+func TestCancelAuthorize(t *testing.T) {
+	started := make(chan struct{}, 2)
+	calls := 0
+	flow := authFlowFunc(func(ctx context.Context, onPrompt func(domain.DeviceCode)) (domain.Token, error) {
+		calls++
+		started <- struct{}{}
+		if calls == 1 {
+			<-ctx.Done()
+			return domain.Token{}, ctx.Err()
+		}
+		return domain.Token{AccessToken: "second"}, nil
+	})
+	store := &authStore{}
+	s := NewAuthService(store, flow, nil)
+
+	s.CancelAuthorize() // без идущего входа — ничего не делает
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.EnsureAuthenticated(prompt)
+		done <- err
+	}()
+	<-started
+	s.CancelAuthorize()
+
+	select {
+	case err := <-done:
+		if err != ErrAuthCanceled {
+			t.Fatalf("отменённый вход: %v, ожидалась ErrAuthCanceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("CancelAuthorize не прервал вход")
+	}
+	if store.clears != 0 {
+		t.Fatal("отмена входа не должна стирать сохранённый токен")
+	}
+
+	tok, err := s.EnsureAuthenticated(prompt)
+	if err != nil || tok.AccessToken != "second" {
+		t.Fatalf("вход после отмены: %+v, %v", tok, err)
 	}
 }
 

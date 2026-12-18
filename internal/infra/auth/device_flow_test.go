@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"twixp/internal/domain"
 )
 
 // fastPolling убирает секундные паузы опроса.
@@ -75,13 +77,21 @@ func TestAuthorizeSurvivesTransientFailures(t *testing.T) {
 		"ok",
 	)
 
-	var prompted string
-	tok, err := f.Authorize(context.Background(), func(code, uri string) { prompted = code })
+	var prompted domain.DeviceCode
+	before := time.Now()
+	tok, err := f.Authorize(context.Background(), func(dc domain.DeviceCode) { prompted = dc })
 	if err != nil {
 		t.Fatalf("временные сбои не должны обрывать вход: %v", err)
 	}
-	if tok.AccessToken != "at" || tok.RefreshToken != "rt" || prompted != "ABCD" {
-		t.Fatalf("токен %+v, код %q", tok, prompted)
+	if tok.AccessToken != "at" || tok.RefreshToken != "rt" {
+		t.Fatalf("токен %+v", tok)
+	}
+	if prompted.UserCode != "ABCD" || prompted.VerificationURI != "https://twitch.tv/activate" {
+		t.Fatalf("код %+v", prompted)
+	}
+	// Срок — expires_in (60 с) от момента получения кода.
+	if prompted.ExpiresAt.Before(before.Add(60*time.Second)) || prompted.ExpiresAt.After(time.Now().Add(60*time.Second)) {
+		t.Fatalf("срок кода %v, ожидалось ~%v", prompted.ExpiresAt, before.Add(60*time.Second))
 	}
 	if *polls != 7 {
 		t.Fatalf("опросов %d", *polls)
@@ -124,6 +134,14 @@ func TestAuthorizeCancelled(t *testing.T) {
 	_, err := f.Authorize(ctx, nil)
 	if err == nil || !strings.Contains(err.Error(), context.Canceled.Error()) {
 		t.Fatalf("ожидали отмену, получили %v", err)
+	}
+}
+
+// Без expires_in срок кода неизвестен (нулевой), а не "уже истёк".
+func TestDeviceCodeWithoutExpiry(t *testing.T) {
+	dc := (&deviceCodeResponse{UserCode: "X", VerificationURI: "u"}).toDomain(time.Now())
+	if !dc.ExpiresAt.IsZero() || dc.UserCode != "X" || dc.VerificationURI != "u" {
+		t.Fatalf("%+v", dc)
 	}
 }
 

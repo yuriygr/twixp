@@ -29,6 +29,9 @@ var ErrNoReusableToken = errors.New("нет токена, который мож�
 // стоит показать "нет связи" и повторить позже.
 var ErrAuthUnavailable = errors.New("сервер авторизации Twitch недоступен, повторите позже")
 
+// ErrAuthCanceled — интерактивный вход отменён (CancelAuthorize, Logout).
+var ErrAuthCanceled = errors.New("вход отменён")
+
 // refreshCooldown — сколько после временного сбоя refresh отвечать
 // ErrAuthUnavailable, не ходя в сеть. Без паузы каждый вызов (а helix
 // просит токен на каждый запрос) заново ждал бы сетевой таймаут под s.mu.
@@ -96,9 +99,9 @@ type AuthService struct {
 
 	// authDone — не nil, пока идёт интерактивный Authorize; закрывается
 	// по его завершении (другой интерактивный вызов ждёт на нём).
-	// cancelAuthorize отменяет этот Authorize (см. Logout). authGen
-	// растёт с каждым Logout: результат входа, начатого до выхода, не
-	// сохраняется.
+	// cancelAuthorize отменяет этот Authorize (см. CancelAuthorize,
+	// Logout). authGen растёт с каждой отменой: результат входа, начатого
+	// до неё, не сохраняется.
 	authDone        chan struct{}
 	cancelAuthorize context.CancelFunc
 	authGen         uint64
@@ -148,7 +151,7 @@ func NewAuthService(store TokenStore, flow AuthFlow, refresher TokenRefresher) *
 //
 // Если интерактивный вход уже идёт (другой вызов с onPrompt != nil),
 // вызов ждёт его завершения и затем начинает заново с шага (1).
-func (s *AuthService) EnsureAuthenticated(onPrompt func(userCode, verificationURI string)) (domain.Token, error) {
+func (s *AuthService) EnsureAuthenticated(onPrompt func(domain.DeviceCode)) (domain.Token, error) {
 	entered := s.now()
 	s.mu.Lock()
 
@@ -184,13 +187,13 @@ func (s *AuthService) EnsureAuthenticated(onPrompt func(userCode, verificationUR
 	s.cancelAuthorize = nil
 	close(done)
 
+	if gen != s.authGen {
+		// Пока пользователь вводил код, вход отменили (CancelAuthorize,
+		// Logout) — токен не сохраняем и не отдаём.
+		return domain.Token{}, ErrAuthCanceled
+	}
 	if err != nil {
 		return domain.Token{}, fmt.Errorf("authorize: %v", err)
-	}
-	if gen != s.authGen {
-		// Пока пользователь вводил код, случился Logout — его решение
-		// важнее: токен не сохраняем и не отдаём.
-		return domain.Token{}, fmt.Errorf("authorize: %v", context.Canceled)
 	}
 
 	if err := s.store.Save(token); err != nil {
@@ -335,4 +338,20 @@ func (s *AuthService) Logout() error {
 	s.invalidAccessToken = ""
 	s.refreshFailedAt = time.Time{}
 	return s.store.Clear()
+}
+
+// CancelAuthorize прерывает идущий интерактивный вход (пользователь
+// нажал «Отмена»): EnsureAuthenticated, ждущий кода, возвращает
+// ErrAuthCanceled, а токен, если всё же успеет прийти, не
+// сохраняется. Сохранённый токен не трогает. Без идущего входа ничего
+// не делает.
+func (s *AuthService) CancelAuthorize() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.cancelAuthorize == nil {
+		return
+	}
+	s.cancelAuthorize()
+	s.authGen++
 }

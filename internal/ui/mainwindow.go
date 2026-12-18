@@ -18,7 +18,7 @@
 // MainWindow отвечает только за жизненный цикл окна целиком: сборку
 // самого окна (единственный постоянный элемент — контейнер под
 // страницы, см. pagehost.go) и путь сообщения об ошибках. Экран входа
-// (signinpage.go) и экран чата (chatpage.go, sidebar.go, chatpane.go)
+// (page_sign.go) и экран чата (page_chat.go, sidebar.go, chatpane.go)
 // — отдельные "страницы", переключаемые через pageHost; MainWindow
 // только решает, какая страница должна быть показана сейчас
 // (EnsureSignedIn/applySignIn), не занимаясь их внутренней логикой.
@@ -80,7 +80,12 @@ type Backend interface {
 	// жать "Войти". onPrompt != nil — сигнал "можно и интерактивно", он же
 	// и есть способ показать пользователю код устройства; используется
 	// только в ответ на клик по кнопке "Войти".
-	SignIn(events app.SessionEvents, onPrompt func(userCode, verificationURI string)) (Session, error)
+	SignIn(events app.SessionEvents, onPrompt func(domain.DeviceCode)) (Session, error)
+
+	// CancelSignIn прерывает ожидание кода в идущем интерактивном SignIn:
+	// тот возвращает app.ErrAuthCanceled. Без идущего входа ничего не
+	// делает.
+	CancelSignIn()
 
 	// FetchImage скачивает и декодирует картинку по ссылке (с кэшем).
 	FetchImage(url string) (image.Image, error)
@@ -105,7 +110,7 @@ type Backend interface {
 
 // SignIn — вход, уже привязанный к окну (см. Backend.SignIn): так его
 // получают страница входа и тихий вход при старте.
-type SignIn func(onPrompt func(userCode, verificationURI string)) (Session, error)
+type SignIn func(onPrompt func(domain.DeviceCode)) (Session, error)
 
 // statusReporter — общий канал сообщений об ошибках/статусе для
 // MainWindow и его дочерних контроллеров (sidebar, chatPane). Оба
@@ -129,7 +134,8 @@ type MainWindow struct {
 	statusItem *walk.StatusBarItem
 	// connectionStatusItem — статус соединения EventSub ("Подключено"/
 	// "Переподключение...", см. ConnectionChanged). Пусто до первого
-	// подключения (до входа Hub ещё не существует).
+	// подключения (до входа Hub ещё не существует, и "Подключение..."
+	// сбивало бы с толку на странице входа).
 	connectionStatusItem *walk.StatusBarItem
 	pages                *pageHost
 
@@ -195,7 +201,7 @@ func New(backend Backend) (*MainWindow, error) {
 	}
 	// Окно передаёт себя как приёмник событий сессии: backend узнаёт о нём
 	// только в момент входа, отдельного шага "присоединить окно" нет.
-	m.signIn = func(onPrompt func(userCode, verificationURI string)) (Session, error) {
+	m.signIn = func(onPrompt func(domain.DeviceCode)) (Session, error) {
 		return backend.SignIn(m, onPrompt)
 	}
 	fetchImage := ImageFetcher(backend.FetchImage)
@@ -205,7 +211,7 @@ func New(backend Backend) (*MainWindow, error) {
 	// вызова newSidebar нужен уже существующий (пусть ещё без виджетов)
 	// указатель на chatPane, а не наоборот. Сами виджеты обоих
 	// появятся позже, при первом показе страницы чата — см.
-	// applySignIn/chatpage.go.
+	// applySignIn/page_chat.go.
 	m.chatPane = newChatPane(m, fetchImage)
 	m.sidebar = newSidebar(fetchImage, m, m.chatPane.ensureWatching, func(channel domain.Channel) {
 		m.chatPane.showChannel(channel.ID)
@@ -274,7 +280,7 @@ func (m *MainWindow) build() error {
 			// (10000), чтобы визуально забрать всё оставшееся место:
 			// отрисовка всё равно обрежется по реальной ширине бара,
 			// реального переполнения не бывает.
-			{AssignTo: &m.connectionStatusItem, Text: "Подключение...", Width: 160},
+			{AssignTo: &m.connectionStatusItem, Width: 160},
 			{AssignTo: &m.statusItem, Text: "Запуск...", Width: 10000},
 		},
 		Children: []declarative.Widget{
@@ -477,7 +483,7 @@ func (m *MainWindow) applySettings(s domain.Settings) {
 }
 
 // onSettingsClicked открывает диалог настроек (см. settingsdialog.go) —
-// кнопка "Настройки" под списком каналов (см. chatpage.go).
+// кнопка "Настройки" под списком каналов (см. page_chat.go).
 func (m *MainWindow) onSettingsClicked() {
 	showSettingsDialog(m.window, m.settings, m.saveSettings, m.applySettings)
 }
@@ -556,7 +562,7 @@ func (m *MainWindow) onMouseWheel(x, y int, button walk.MouseButton) {
 //
 // Каждый виджет проверяется на nil отдельно: до входа (или пока не
 // показана страница чата) часть из них ещё не создана — см.
-// applySignIn/chatpage.go.
+// applySignIn/page_chat.go.
 func (m *MainWindow) redrawClientEdges() {
 	const swpFrameOnly = win.SWP_NOMOVE | win.SWP_NOSIZE | win.SWP_NOZORDER | win.SWP_FRAMECHANGED
 
@@ -638,7 +644,7 @@ func (m *MainWindow) EnsureSignedIn() {
 // обычном режиме или в режиме ожидания связи. Только из UI-потока.
 func (m *MainWindow) showSignInPage(waiting bool) {
 	if m.signPage == nil {
-		page := newSignInPage(m.signIn, m.applySignIn, m.onSignInUnavailable)
+		page := newSignInPage(m.signIn, m.backend.CancelSignIn, m.applySignIn, m.onSignInUnavailable, m.done)
 		if err := m.pages.show(page.factory()); err != nil {
 			log.Println("построить страницу входа:", err)
 			m.window.Close()
@@ -664,11 +670,19 @@ func (m *MainWindow) onSignInUnavailable() {
 // на которое опирается код: pageHost.show просто идемпотентно заменяет
 // текущую страницу, какая бы она ни была.
 func (m *MainWindow) applySignIn(result Session) {
+	signPage := m.signPage
 	m.signPage = nil
+	if signPage != nil {
+		signPage.close()
+	}
 	if err := m.pages.show(buildChatPage(m)); err != nil {
 		log.Println("построить страницу чата:", err)
 		m.window.Close()
 		return
+	}
+	if signPage != nil {
+		// Виджеты страницы входа уже уничтожены — картинку можно освободить.
+		signPage.disposeImages()
 	}
 
 	// Один объект на оба компонента: вошли — значит, есть всё сразу
