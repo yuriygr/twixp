@@ -88,7 +88,9 @@ type FollowStatus struct {
 	Since     time.Time // нулевое, если не подписан или дата неизвестна
 }
 
-// Text — подпись для окна канала.
+// Text — подпись для окна канала. Дата — в местном времени (time.Local):
+// подписка, оформленная в 00:30 по Москве, не должна показываться
+// вчерашним днём, как вышло бы в UTC.
 func (f FollowStatus) Text() string {
 	switch {
 	case !f.Following:
@@ -96,7 +98,7 @@ func (f FollowStatus) Text() string {
 	case f.Since.IsZero():
 		return "Вы подписаны"
 	default:
-		return "Вы подписаны с " + f.Since.UTC().Format("02.01.2006")
+		return "Вы подписаны с " + f.Since.In(time.Local).Format("02.01.2006")
 	}
 }
 

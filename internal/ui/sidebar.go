@@ -13,13 +13,21 @@ import (
 	"github.com/lxn/walk"
 	"github.com/lxn/win"
 
+	"twixp/internal/app"
 	"twixp/internal/domain"
 )
 
-// avatarSize — сторона иконки в сайдбаре, в пикселях. 16×16 — это то,
-// что просили: минимально осмысленный размер для списка чатов, не
-// расталкивающий текст.
-const avatarSize = 16
+// avatarSize — сторона иконки в сайдбаре: размер ImageList, который walk
+// создаёт для TableView (SM_CXSMICON — 16 при обычном DPI, больше при
+// крупном). Картинка готовится ровно под него, без растяжения.
+var avatarSize = smallIconSize()
+
+func smallIconSize() int {
+	if n := int(win.GetSystemMetrics(win.SM_CXSMICON)); n > 0 {
+		return n
+	}
+	return 16
+}
 
 // sidebar — список открытых чатов слева: TableView с аватарками и
 // поле добавления нового канала по логину. Сознательно не знает
@@ -57,6 +65,14 @@ type sidebar struct {
 	// по ID, поэтому по индексу из CurrentIndexChanged нужно самим
 	// найти, какому domain.Channel он соответствует.
 	channelOrder []domain.Channel
+	// held — каналы из channelOrder, которые сохранены, но ещё не
+	// открыты (восстанавливаются в фоне, см. app.ChatWorkspace.Held). В
+	// списке они с пометкой "подключение…", выбрать их нельзя, удалить —
+	// можно.
+	held map[string]bool
+	// activeID — канал, выбранный пользователем (или автоматически);
+	// по нему восстанавливается выделение после перестройки списка.
+	activeID string
 
 	// avatarsInFlight — какие каналы (по ID) уже в процессе загрузки
 	// аватарки прямо сейчас. Без этого повторный reload (пока первая
@@ -107,11 +123,16 @@ func (s *sidebar) setSession(session *Session) {
 // пользователю показывался как закрытый. Теперь оба пути ведут себя
 // одинаково, потому что это одна и та же функция, а не два похожих
 // куска кода в разных местах.
+//
+// Сохранённые каналы открываются в фоне уже после входа и приходят через
+// ChannelsChanged: пока канал не открыт, он показан с пометкой
+// "подключение…"; когда открывается первый, он сразу выбирается (см.
+// restoreSelection).
 func (s *sidebar) reload() {
 	if s.session == nil {
 		return // вход ещё не выполнен — показывать нечего
 	}
-	channels := s.session.Workspace.List()
+	channels, held := s.listChannels()
 
 	live := make(map[string]bool, len(channels))
 	for _, ch := range channels {
@@ -119,16 +140,64 @@ func (s *sidebar) reload() {
 	}
 	for _, ch := range s.channelOrder {
 		if !live[ch.ID] {
+			if ch.ID == s.activeID {
+				s.activeID = ""
+			}
 			s.onChannelRemoved(ch.ID)
 		}
 	}
 
 	s.channelOrder = channels
-	s.model.setChannels(channels)
+	s.held = held
+	s.model.setChannels(channels, held)
 
 	for _, ch := range channels {
 		s.ensureAvatar(ch)
-		s.onChannelOpened(ch)
+		if !held[ch.ID] {
+			s.onChannelOpened(ch)
+		}
+	}
+
+	s.restoreSelection()
+}
+
+// listChannels — открытые каналы, затем сохранённые, но ещё не открытые.
+// Одним снимком workspace: канал, открывшийся между двумя отдельными
+// запросами, иначе выпал бы из списка до следующей перерисовки.
+func (s *sidebar) listChannels() ([]domain.Channel, map[string]bool) {
+	channels, heldChannels := s.session.Workspace.Channels()
+	held := make(map[string]bool)
+	for _, ch := range heldChannels {
+		held[ch.ID] = true
+		channels = append(channels, ch)
+	}
+	return channels, held
+}
+
+// restoreSelection возвращает выделение на выбранный канал после
+// перестройки списка (PublishRowsReset его сбрасывает), а если выбранного
+// нет — выбирает активный в workspace или первый открытый.
+func (s *sidebar) restoreSelection() {
+	if s.view == nil {
+		return
+	}
+	target := s.activeID
+	if target == "" || s.held[target] {
+		target = ""
+		if active, _, ok := s.session.Workspace.Active(); ok {
+			target = active.ID
+		}
+	}
+	if target == "" {
+		for _, ch := range s.channelOrder {
+			if !s.held[ch.ID] {
+				target = ch.ID
+				break
+			}
+		}
+	}
+	if target != "" {
+		s.selectChannel(target)
 	}
 }
 
@@ -207,8 +276,8 @@ func (s *sidebar) refreshChannels() {
 		return
 	}
 
-	channels := s.session.Workspace.List()
-	if !sameChannelIDs(channels, s.channelOrder) {
+	channels, held := s.listChannels()
+	if !sameChannelIDs(channels, s.channelOrder) || !sameSet(held, s.held) {
 		s.reload()
 		return
 	}
@@ -219,6 +288,18 @@ func (s *sidebar) refreshChannels() {
 	for _, ch := range channels {
 		s.ensureAvatar(ch)
 	}
+}
+
+func sameSet(a, b map[string]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if !b[k] {
+			return false
+		}
+	}
+	return true
 }
 
 func sameChannelIDs(a, b []domain.Channel) bool {
@@ -255,11 +336,19 @@ func (s *sidebar) selectChannel(channelID string) {
 // пользователя (onSidebarSelectionChanged), программного выбора после
 // добавления или удаления (selectChannel). Помечает канал активным в
 // workspace и просит chatPane показать его историю.
+//
+// Канал, который ещё подключается, не активируется: чата у него пока нет.
 func (s *sidebar) activate(channel domain.Channel) {
-	if err := s.session.Workspace.SetActive(channel.ID); err != nil {
-		s.status.logAndShowError(err)
+	if s.held[channel.ID] {
 		return
 	}
+	if err := s.session.Workspace.SetActive(channel.ID); err != nil {
+		if err != app.ErrNotOpen {
+			s.status.logAndShowError(err)
+		}
+		return
+	}
+	s.activeID = channel.ID
 	s.onChannelActivated(channel)
 }
 
@@ -315,41 +404,37 @@ func (s *sidebar) onChannelInfoClicked() {
 }
 
 // onDeleteChannelClicked — пункт контекстного меню "Удалить чат".
-// Закрывает TODO о том, что пользователь не может закрыть чат сам
-// (раньше это делал только Hub при отзыве подписки). Подтверждение —
-// потому что случайный правый клик + Enter/клик мимо не должен молча
-// снести открытый чат.
+// Подтверждение — обычным окном walk (не MsgBox: тот останавливает
+// обработку Synchronize, и чат замирал бы, пока вопрос открыт), чтобы
+// случайный правый клик + Enter не закрыл чат молча.
 func (s *sidebar) onDeleteChannelClicked() {
 	channel, ok := s.currentChannel()
 	if !ok {
 		return
 	}
 
-	if walk.MsgBox(s.window, "Удалить чат",
-		fmt.Sprintf("Закрыть чат %s?", channel.DisplayName),
-		walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) != walk.DlgCmdYes {
+	name := channel.DisplayName
+	if name == "" {
+		name = channel.Name
+	}
+	if !confirmDialog(s.window, "Удалить чат", fmt.Sprintf("Закрыть чат %s?", name), "Закрыть чат") {
+		return
+	}
+	if s.session == nil {
 		return
 	}
 
-	if err := s.session.Workspace.Remove(channel.ID); err != nil {
+	// Remove возвращается сразу (отписка идёт в фоне) и работает и для
+	// ещё не открытых каналов. ErrNotOpen — канал уже закрылся сам, пока
+	// был открыт вопрос.
+	if err := s.session.Workspace.Remove(channel.ID); err != nil && err != app.ErrNotOpen {
 		s.status.logAndShowError(fmt.Errorf("удалить чат %s: %v", channel.Name, err))
 	}
 
-	// onChannelRemoved для этого канала вызовет сам reload() — он
-	// сравнивает workspace.List() с тем, что было в channelOrder до
-	// этого вызова, и сам находит разницу (см. reload). Раньше тут был
-	// ещё и явный s.onChannelRemoved(channel.ID) — избыточный (и, если
-	// Remove выше вернул ошибку и канал на самом деле остался открытым,
-	// неверный: chatPane забыл бы историю канала, который на самом деле
-	// никуда не делся).
+	// onChannelRemoved вызовет сам reload(), сравнив workspace.List() с
+	// channelOrder: если Remove не удался и канал остался, его история не
+	// пропадёт. Следующий открытый канал выберет restoreSelection.
 	s.reload()
-
-	// Если что-то ещё осталось открытым — делаем активным первый канал
-	// в списке через тот же selectChannel, что и остальные пути выбора
-	// (см. его комментарий про то, почему это не просто SetCurrentIndex).
-	if len(s.channelOrder) > 0 {
-		s.selectChannel(s.channelOrder[0].ID)
-	}
 }
 
 // nativeClientEdge убирает чёрную WS_BORDER рамку у TableView и
@@ -433,6 +518,9 @@ func (s *sidebar) onAddChannelClicked() {
 		return
 	}
 
+	if s.window == nil {
+		return
+	}
 	s.addChannelBtn.SetEnabled(false)
 	go s.addChannels(logins)
 }
@@ -449,12 +537,22 @@ func (s *sidebar) onAddChannelClicked() {
 // что это когда-нибудь станет неверным незаметно: без неё nil-сессия
 // обернулась бы совсем не показательной паникой где-то в глубине
 // горутины, а не понятной ошибкой в статус-баре.
+//
+// Кнопка "Добавить канал" включается обратно в любом исходе, в том числе
+// при панике в сетевом коде.
 func (s *sidebar) addChannels(logins []string) {
 	var (
 		lastAdded domain.Channel
 		added     bool
 		failures  []string
 	)
+
+	defer func() {
+		if r := recover(); r != nil {
+			log.Println("добавить канал: паника:", r)
+			s.window.Synchronize(func() { s.addChannelBtn.SetEnabled(true) })
+		}
+	}()
 
 	session := s.session // читаем один раз: дальше работаем в горутине
 
@@ -474,12 +572,6 @@ func (s *sidebar) addChannels(logins []string) {
 		}
 
 		lastAdded, added = channel, true
-	}
-
-	if s.window == nil {
-		// Дальше сообщить об ошибке уже некому и нечем — Synchronize
-		// без window означало бы панику вместо тихого выхода.
-		return
 	}
 
 	s.window.Synchronize(func() {
@@ -533,6 +625,9 @@ type channelListModel struct {
 	// ровно как раньше, пока applySettings не подъехал с настоящим
 	// значением после входа.
 	showAvatars bool
+
+	// held — каналы, которые ещё подключаются (подпись "подключение…").
+	held map[string]bool
 }
 
 func newChannelListModel() *channelListModel {
@@ -548,7 +643,15 @@ func (m *channelListModel) RowCount() int {
 }
 
 func (m *channelListModel) Value(row, _ int) interface{} {
-	return m.channels[row].DisplayName
+	ch := m.channels[row]
+	name := ch.DisplayName
+	if name == "" {
+		name = ch.Name
+	}
+	if m.held[ch.ID] {
+		return name + " (подключение…)"
+	}
+	return name
 }
 
 // Image — часть интерфейса walk.ImageProvider. nil означает "иконки
@@ -587,8 +690,9 @@ func (m *channelListModel) setShowAvatars(show bool) {
 // (HBITMAP, GDI-объект с жёстким лимитом на процесс). Дешевле всего
 // чистить сразу тут, а не заводить отдельный forget-путь только под
 // это: набор каналов и так пересобирается целиком на каждое изменение.
-func (m *channelListModel) setChannels(channels []domain.Channel) {
+func (m *channelListModel) setChannels(channels []domain.Channel, held map[string]bool) {
 	m.channels = channels
+	m.held = held
 
 	live := make(map[string]bool, len(channels))
 	for _, ch := range channels {

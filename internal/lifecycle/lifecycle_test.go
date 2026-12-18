@@ -5,7 +5,9 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestCloseRunsInReverseOrder(t *testing.T) {
@@ -88,17 +90,98 @@ func TestEmptyStack(t *testing.T) {
 
 func TestConcurrentAddAndClose(t *testing.T) {
 	var s Stack
+	var calls int32
 	var wg sync.WaitGroup
-	for i := 0; i < 20; i++ {
+	start := make(chan struct{})
+	const n = 50
+	for i := 0; i < n; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			s.Add("r", func() error { return nil })
+			<-start
+			s.Add("r", func() error { atomic.AddInt32(&calls, 1); return nil })
 		}()
 	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	close(start)
 	wg.Wait()
+
+	// Каждая очистка выполнена ровно один раз: либо стеком в Close, либо
+	// сразу в Add, если тот пришёл после Close.
+	if got := atomic.LoadInt32(&calls); got != n {
+		t.Fatalf("выполнено %d очисток из %d", got, n)
+	}
+}
+
+func TestAddAfterCloseRunsImmediately(t *testing.T) {
+	var s Stack
+	var reported []string
+	s.OnError = func(name string, err error) { reported = append(reported, name+": "+err.Error()) }
+	s.Close()
+
+	ran := false
+	s.Add("поздний", func() error { ran = true; return nil })
+	if !ran {
+		t.Fatal("очистка, добавленная после Close, должна выполниться сразу")
+	}
+
+	s.Add("сбойный", func() error { return errors.New("не закрылся") })
+	s.Add("паникёр", func() error { panic("бум") })
+	want := []string{"сбойный: не закрылся", "паникёр: паника: бум"}
+	if !reflect.DeepEqual(reported, want) {
+		t.Fatalf("OnError получил %v, ожидали %v", reported, want)
+	}
+
+	// Повторный Close не выполняет их ещё раз.
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSecondCloseWaitsForFirst(t *testing.T) {
+	var s Stack
+	release := make(chan struct{})
+	started := make(chan struct{})
+	finished := make(chan struct{})
+	s.Add("медленный", func() error {
+		close(started)
+		<-release
+		close(finished)
+		return nil
+	})
+
+	go s.Close()
+	<-started
+
+	second := make(chan struct{})
+	go func() {
+		s.Close()
+		close(second)
+	}()
+
+	select {
+	case <-second:
+		t.Fatal("второй Close вернулся, пока первый ещё закрывает")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-second:
+	case <-time.After(5 * time.Second):
+		t.Fatal("второй Close не дождался первого")
+	}
+	select {
+	case <-finished:
+	default:
+		t.Fatal("второй Close вернулся раньше, чем закончилась очистка")
 	}
 }
 

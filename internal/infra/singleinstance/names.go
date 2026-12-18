@@ -13,6 +13,7 @@ package singleinstance
 import (
 	"crypto/sha1"
 	"encoding/hex"
+	"path/filepath"
 	"strings"
 )
 
@@ -23,7 +24,15 @@ import (
 // Префикс Local\ — пространство имён текущего сеанса: у каждого
 // пользователя при быстром переключении на XP свой экземпляр, и один не
 // блокирует запуск у другого.
+//
+// Относительный путь (запасной каталог ./data, см. appdir.Dir) сначала
+// превращается в абсолютный: иначе два экземпляра, запущенные из разных
+// рабочих каталогов, получили бы одно имя при разных данных, а
+// "./data" и "data" из одного каталога — разные имена при общих данных.
 func objectNames(key string) (mutex, event string) {
+	if abs, err := filepath.Abs(key); err == nil {
+		key = abs
+	}
 	// Регистр пути на Windows не различается, так что "C:\Data" и
 	// "c:\data" — один и тот же каталог.
 	sum := sha1.Sum([]byte(strings.ToLower(key)))

@@ -10,8 +10,14 @@ import (
 // качество некритично, а тащить внешнюю зависимость
 // (golang.org/x/image, ещё один коммит для пиновки под Go 1.10.8) ради
 // этого не стоит.
+//
+// size <= 0 или пустой src — пустая картинка 0×0 (а не паника на
+// отрицательных размерах или делении на ноль).
 func ResizeNearest(src image.Image, size int) image.Image {
 	bounds := src.Bounds()
+	if size <= 0 || bounds.Empty() {
+		return image.NewRGBA(image.Rectangle{})
+	}
 	sw, sh := bounds.Dx(), bounds.Dy()
 
 	dst := image.NewRGBA(image.Rect(0, 0, size, size))

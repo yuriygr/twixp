@@ -72,7 +72,7 @@ func showProfileDialog(owner *walk.MainWindow, d profileDialogData) {
 	case len(titles) > 0:
 		// Бейджи есть, но ни одна иконка не загрузилась (нет сети) —
 		// хотя бы названиями, чтобы информация не пропала.
-		children = append(children, declarative.Label{Text: strings.Join(titles, ", ")})
+		children = append(children, declarative.Label{Text: labelText(strings.Join(titles, ", "))})
 	}
 
 	children = append(children,
@@ -132,7 +132,7 @@ func showProfileDialog(owner *walk.MainWindow, d profileDialogData) {
 		avatar.load(life, d.fetchImage, profile.AvatarURL, line.AuthorLogin)
 	}()
 
-	dlg.Run()
+	runModal(owner, dlg)
 
 	life.finish()
 	avatar.dispose()

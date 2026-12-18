@@ -40,12 +40,16 @@ func (p UserProfile) BroadcasterLabel() string {
 // AccountAgeText — "На Twitch с 14.12.2016 (9 лет)"; пустая строка, если
 // дата создания неизвестна. now передаётся параметром, а не берётся из
 // time.Now(), чтобы функция была детерминированной (и проверяемой).
+//
+// Дата и годовщина считаются в часовом поясе now (у time.Now() это
+// местное время): аккаунт, созданный 01.01 в 00:30 по Москве, Twitch
+// присылает как 31.12 21:30 UTC, а человек ждёт увидеть 01.01. Для
+// созданных 29.02 полный год в невисокосный год наступает 01.03.
 func AccountAgeText(created, now time.Time) string {
 	if created.IsZero() {
 		return ""
 	}
-	created = created.UTC()
-	now = now.UTC()
+	created = created.In(now.Location())
 
 	years := now.Year() - created.Year()
 	// Годовщина в этом году ещё не наступила — полных лет на один меньше.

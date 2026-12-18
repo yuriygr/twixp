@@ -43,14 +43,19 @@ func newBlob(data []byte) *dataBlob {
 }
 
 // takeBlob копирует содержимое выходного блоба в обычный слайс и
-// освобождает память, выделенную системой (LocalFree).
+// освобождает память, выделенную системой (LocalFree). Перед
+// освобождением буфер затирается нулями: после CryptUnprotectData в нём
+// лежит расшифрованный токен, а LocalFree память не очищает — она
+// вернулась бы в кучу процесса вместе с секретом.
 func takeBlob(out *dataBlob) []byte {
 	if out.pbData == nil {
 		return nil
 	}
 	n := int(out.cbData)
+	buf := (*[1 << 30]byte)(unsafe.Pointer(out.pbData))[:n:n]
 	res := make([]byte, n)
-	copy(res, (*[1 << 30]byte)(unsafe.Pointer(out.pbData))[:n:n])
+	copy(res, buf)
+	wipe(buf)
 	procLocalFree.Call(uintptr(unsafe.Pointer(out.pbData)))
 	return res
 }

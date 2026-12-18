@@ -25,6 +25,8 @@ import (
 
 	"github.com/lxn/walk"
 	"github.com/lxn/walk/declarative"
+
+	"twixp/internal/app"
 )
 
 // blankDeviceCodeText — заготовка на месте строк device-кода, пока
@@ -45,12 +47,11 @@ const blankDeviceCodeText = ""
 // что в лейбле сейчас написано, пустая строка или реальный код.
 var deviceCodeLineSize = declarative.Size{Width: 460, Height: 26}
 
-// signInPage — контроллер страницы входа. Не знает про MainWindow
-// вообще: единственное, что ему нужно от внешнего мира — функция входа
-// и коллбэк onSuccess, вызываемый уже в UI-потоке после успешного
-// входа. За экран (Synchronize, MsgBox) отвечает root.Form() — тот
-// самый MainWindow, но получаемый через обычный API виджета, а не
-// явную ссылку.
+// signInPage — контроллер страницы входа. Не знает про MainWindow:
+// ему нужны функция входа и коллбэки, вызываемые в UI-потоке —
+// onSuccess после успешного входа и onUnavailable, когда Twitch
+// недоступен, а токен сохранён (app.ErrAuthUnavailable). Владелец окон
+// и Synchronize — root.Form().
 type signInPage struct {
 	root      *walk.Composite
 	signInBtn *walk.PushButton
@@ -69,8 +70,13 @@ type signInPage struct {
 	deviceCodeLine2 *walk.Label // сам URL (verificationURI)
 	deviceCodeLine3 *walk.Label // "и введите код: XXXXXXXX"
 
-	signIn    SignIn
-	onSuccess func(Session)
+	signIn        SignIn
+	onSuccess     func(Session)
+	onUnavailable func()
+
+	// waiting — страница в режиме ожидания связи с Twitch: кнопка
+	// выключена, вместо кода — сообщение о повторах.
+	waiting bool
 }
 
 // deviceCodeLine строит один центрированный ряд для строки device-кода
@@ -92,14 +98,29 @@ func deviceCodeLine(assignTo **walk.Label) declarative.Widget {
 	}
 }
 
-// buildSignInPage — pageFactory для pageHost.show (см. pagehost.go).
-func buildSignInPage(signIn SignIn, onSuccess func(Session)) pageFactory {
+func newSignInPage(signIn SignIn, onSuccess func(Session), onUnavailable func()) *signInPage {
+	return &signInPage{signIn: signIn, onSuccess: onSuccess, onUnavailable: onUnavailable}
+}
+
+// factory — pageFactory для pageHost.show (см. pagehost.go).
+func (p *signInPage) factory() pageFactory {
 	return func(parent walk.Container) (*walk.Composite, error) {
-		p := &signInPage{signIn: signIn, onSuccess: onSuccess}
 		if err := p.build(parent); err != nil {
 			return nil, err
 		}
 		return p.root, nil
+	}
+}
+
+// setWaiting переключает режим ожидания связи с Twitch (фоновые повторы
+// входа идут в MainWindow.EnsureSignedIn).
+func (p *signInPage) setWaiting(waiting bool) {
+	p.waiting = waiting
+	p.signInBtn.SetEnabled(!waiting)
+	if waiting {
+		p.setDeviceCodeLines("Нет связи с Twitch", "повторяем…", "")
+	} else {
+		p.resetDeviceCode()
 	}
 }
 
@@ -146,9 +167,22 @@ func (p *signInPage) build(parent walk.Container) error {
 // resetDeviceCode прячет код с прошлой попытки (если она была) —
 // вызывается и перед новой попыткой, и при ошибке.
 func (p *signInPage) resetDeviceCode() {
-	p.deviceCodeLine1.SetText(blankDeviceCodeText)
-	p.deviceCodeLine2.SetText(blankDeviceCodeText)
-	p.deviceCodeLine3.SetText(blankDeviceCodeText)
+	p.setDeviceCodeLines(blankDeviceCodeText, blankDeviceCodeText, blankDeviceCodeText)
+}
+
+// setDeviceCodeLines выводит три строки под кнопкой. SetText сам не
+// гарантирует перерисовку: updateParentLayout в Label.SetText (vendor
+// lxn/walk, label.go) пропускает перепозиционирование при неизменных
+// Bounds, а размер у строк фиксирован (deviceCodeLineSize), поэтому
+// Invalidate явный.
+func (p *signInPage) setDeviceCodeLines(l1, l2, l3 string) {
+	for _, pair := range []struct {
+		label *walk.Label
+		text  string
+	}{{p.deviceCodeLine1, l1}, {p.deviceCodeLine2, l2}, {p.deviceCodeLine3, l3}} {
+		pair.label.SetText(labelText(pair.text))
+		pair.label.Invalidate()
+	}
 }
 
 func (p *signInPage) onSignInClicked() {
@@ -167,11 +201,7 @@ func (p *signInPage) interactiveSignIn() {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Println("вход: паника:", r)
-			p.root.Synchronize(func() {
-				p.resetDeviceCode()
-				walk.MsgBox(p.root.Form(), "Не удалось войти", fmt.Sprint(r), walk.MsgBoxIconError)
-				p.signInBtn.SetEnabled(true)
-			})
+			p.root.Synchronize(func() { p.showError(fmt.Sprint(r)) })
 		}
 	}()
 
@@ -179,33 +209,29 @@ func (p *signInPage) interactiveSignIn() {
 	result, err := p.signIn(func(userCode, verificationURI string) {
 		log.Println("вход: получен device code, показываю пользователю")
 		p.root.Synchronize(func() {
-			p.deviceCodeLine1.SetText("Откройте")
-			p.deviceCodeLine2.SetText(verificationURI)
-			p.deviceCodeLine3.SetText("и введите код: " + userCode)
-			// SetText не гарантирует немедленную перерисовку сама по
-			// себе: updateParentLayout внутри Label.SetText (см. vendor
-			// lxn/walk, label.go) пропускает перепозиционирование, если
-			// вычисленные Bounds не изменились — а у нас они специально
-			// не меняются (см. deviceCodeLineSize выше). Invalidate
-			// явный и не зависит от угадывания, всегда ли сама
-			// перерисовывается STATIC на WM_SETTEXT в конкретной сборке
-			// Windows.
-			p.deviceCodeLine1.Invalidate()
-			p.deviceCodeLine2.Invalidate()
-			p.deviceCodeLine3.Invalidate()
+			p.setDeviceCodeLines("Откройте", verificationURI, "и введите код: "+userCode)
 		})
 	})
 
 	p.root.Synchronize(func() {
 		log.Println("вход: signIn вернулся, err =", err)
-		if err != nil {
-			log.Println("вход:", err)
-			p.resetDeviceCode()
-			walk.MsgBox(p.root.Form(), "Не удалось войти", err.Error(), walk.MsgBoxIconError)
-			p.signInBtn.SetEnabled(true)
-			return
+		switch {
+		case err == app.ErrAuthUnavailable:
+			if p.onUnavailable != nil {
+				p.onUnavailable()
+			}
+		case err != nil:
+			p.showError(err.Error())
+		default:
+			p.onSuccess(result)
 		}
-
-		p.onSuccess(result)
 	})
+}
+
+// showError сообщает об ошибке входа обычным окном walk (не MsgBox, см.
+// dialog_common.go) и возвращает страницу в исходное состояние.
+func (p *signInPage) showError(text string) {
+	p.resetDeviceCode()
+	messageDialog(p.root.Form(), "Не удалось войти", text)
+	p.signInBtn.SetEnabled(true)
 }

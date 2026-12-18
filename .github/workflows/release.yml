@@ -16,10 +16,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Установить текущий Go (нужен как bootstrap для go1.10.8)
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: "stable"
 
@@ -53,7 +53,9 @@ jobs:
         run: make build GO_XP="$GO_XP"
 
       - name: Назвать бинарник версией тега
-        run: cp bin/twixp.exe "bin/twixp-${GITHUB_REF_NAME}.exe"
+        run: |
+          cp bin/twixp.exe "bin/twixp-${GITHUB_REF_NAME}.exe"
+          (cd bin && sha256sum "twixp-${GITHUB_REF_NAME}.exe" > "twixp-${GITHUB_REF_NAME}.exe.sha256")
 
       - name: Опубликовать релиз
         env:
@@ -61,5 +63,6 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" \
             "bin/twixp-${GITHUB_REF_NAME}.exe" \
+            "bin/twixp-${GITHUB_REF_NAME}.exe.sha256" \
             --title "TwiXP $GITHUB_REF_NAME" \
             --generate-notes

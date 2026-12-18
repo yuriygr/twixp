@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -18,6 +19,7 @@ import (
 
 const (
 	defaultHost = "eventsub.wss.twitch.tv"
+	defaultPort = "443"
 	defaultPath = "/ws"
 )
 
@@ -38,10 +40,44 @@ const defaultKeepaliveTimeout = 10 * time.Second
 // чем считать соединение мёртвым и разрывать его самим (см. readLoop).
 const keepaliveGrace = 5 * time.Second
 
+// stableConnection — сколько должно прожить соединение, чтобы его обрыв
+// считался случайным и backoff начинался заново. Соединение, которое
+// рвётся быстрее (например, Twitch закрывает его кодом 4003), не должно
+// приводить к переподключению без паузы.
+const stableConnection = 30 * time.Second
+
+// migrationDrainTimeout — сколько после welcome на новом соединении
+// дочитывается старое при штатной миграции (session_reconnect). Обычно
+// Twitch закрывает его сам раньше; это потолок на случай, если нет.
+const migrationDrainTimeout = 3 * time.Second
+
+// Повтор подключения к reconnect_url, пока старое соединение живо.
+// Twitch держит старое соединение 30 с, дальше закрывает его кодом
+// 4004, и хаб уходит в обычное переподключение.
+const (
+	migrationRetryDelay = 2 * time.Second
+	migrationAttempts   = 5
+)
+
+// dedupWindow — сколько последних metadata.message_id помнит readLoop
+// для отбрасывания повторных доставок.
+const dedupWindow = 200
+
+// errHubClosed — хаб остановлен вызовом Close.
+var errHubClosed = errors.New("EventSub-хаб закрыт")
+
 // SubscriptionManager — то, что Hub требует от Helix для управления
 // подписками. Узкий контракт вместо прямой зависимости от
 // конкретного *helix.Client — helix реализует его структурно, ничего
 // не зная про этот пакет.
+//
+// Ошибки Create*Subscription хаб классифицирует (см. classifySubError):
+// ошибка с AuthRequired() == true — «нужна повторная авторизация» (канал
+// остаётся, см. OnAuthRequired); если ошибка реализует HTTPStatus() int,
+// 409 считается успехом
+// (подписка уже есть), 429 и 5xx — временным сбоем, прочие 4xx —
+// постоянным; иначе временной считается ошибка с Temporary() == true
+// (в том числе сетевые net.Error) или с Timeout() == true.
 type SubscriptionManager interface {
 	CreateChatSubscription(sessionID string, broadcaster domain.Channel, viewer domain.User) (subscriptionID string, err error)
 	// CreateChatNotificationSubscription — отдельная подписка на
@@ -69,61 +105,138 @@ type SubscriptionManager interface {
 // Hub держит одно WebSocket-соединение к Twitch EventSub и раздаёт
 // входящие сообщения чата по подписанным каналам. Одно соединение
 // обслуживает произвольное число одновременно открытых чатов.
+//
+// Соединение ленивое: поднимается первым subscribe и закрывается, когда
+// уходит последний канал. Без каналов хаб не переподключается.
+// Close останавливает хаб насовсем.
 type Hub struct {
 	subs   SubscriptionManager
 	viewer domain.User
 
-	// OnRevoked вызывается, когда Twitch отзывает подписку не по
-	// нашей инициативе (например, протух токен). Может быть nil.
-	// Hub сознательно не печатает и не логирует это сам — решение,
-	// как показать это пользователю, остаётся за composition root.
+	// OnRevoked вызывается, когда Twitch отзывает подписку
+	// channel.chat.message не по нашей инициативе (например, протух
+	// токен). Может быть nil. Hub сознательно не печатает и не логирует
+	// это сам — решение, как показать это пользователю, остаётся за
+	// composition root.
 	OnRevoked func(channel domain.Channel, status string)
 
 	// OnResubscribeFailed вызывается, когда после аварийного
-	// реконнекта не удалось пересоздать подписку на канал — это
-	// ошибка на нашей стороне (сеть, Helix вернул ошибку и т.п.), а
-	// не отзыв Twitch, поэтому отдельный колбэк, а не OnRevoked.
-	// Канал в этом случае убирается из хаба точно так же, как при
-	// отзыве — дальше не пытаемся сами, что делать (переподключать
-	// заново через /add или показать ошибку) решает composition root.
-	// Может быть nil — тогда ошибка просто молча теряется, как было
-	// раньше.
+	// реконнекта не удалось пересоздать подписку на канал по постоянной
+	// причине (Helix отказал); временные сбои хаб повторяет сам. Канал
+	// в этом случае убирается из хаба точно так же, как при отзыве — что
+	// делать дальше, решает composition root. Может быть nil.
 	OnResubscribeFailed func(channel domain.Channel, err error)
 
-	// OnConnected вызывается при каждом успешном подключении к
-	// EventSub — и при самом первом (см. ensureConnected), и после
-	// каждого аварийного реконнекта (см. handleDisconnect). Может быть
-	// nil. Composition root вешает на это обновление статус-бара
-	// ("Подключено") — сам Hub ничего не знает про UI.
+	// OnAuthRequired вызывается, когда Twitch не принял токен при
+	// переподписке каналов после обрыва (refresh-токен отозван или
+	// протух). Каналы при этом остаются в хабе, и переподписка
+	// повторяется с обычным backoff — без повторного входа она не
+	// пройдёт, поэтому composition root просит пользователя войти
+	// заново. Вызывается не чаще одного раза за серию: снова — только
+	// после успешной подписки. Может быть nil.
+	OnAuthRequired func()
+
+	// OnConnected вызывается, когда соединение установлено и подписки
+	// на нём созданы: после первого подключения (см. subscribe) и после
+	// переподписки всех каналов при аварийном реконнекте (см.
+	// reconnectLoop). Может быть nil. Composition root вешает на это
+	// обновление статус-бара ("Подключено").
 	OnConnected func()
 
 	// OnDisconnected вызывается сразу при обнаружении аварийного
-	// разрыва, до попыток переподключиться (см. handleDisconnect) — то
-	// есть "переподключаемся прямо сейчас", а не "уже переподключились".
-	// Не вызывается на штатной миграции по session_reconnect
-	// (migrateTo) — там соединение не рвётся, а плавно переезжает, для
-	// пользователя ничего не меняется. Может быть nil.
+	// разрыва, если есть каналы и хаб будет переподключаться — то есть
+	// "переподключаемся прямо сейчас". Не вызывается на штатной
+	// миграции по session_reconnect, при закрытии соединения без
+	// каналов и после Close. Может быть nil.
 	OnDisconnected func()
 
-	mu          sync.Mutex
-	conn        *tls.Conn
-	br          *bufio.Reader
-	sessionID   string
-	connectedCh chan struct{}
-	connectErr  error
-	// keepaliveTimeout — интервал keepalive, который Twitch объявил в
-	// session_welcome текущей сессии. readLoop выставляет дедлайн
-	// чтения на этот интервал плюс keepaliveGrace перед каждым чтением
-	// — если за это время ничего не пришло (даже keepalive), считаем
-	// соединение мёртвым и уходим в handleDisconnect, а не висим в
-	// io.ReadFull бесконечно.
-	keepaliveTimeout time.Duration
+	// dial открывает транспортное соединение (TLS) к host:port. Шов для
+	// тестов; по умолчанию dialTLS.
+	dial func(host, port string) (net.Conn, error)
+	// retryDelay — пауза перед попыткой переподключения номер attempt
+	// (с нуля). По умолчанию reconnectDelay.
+	retryDelay func(attempt int) time.Duration
+	// stableAfter, drainTimeout, migrationRetry — см. одноимённые
+	// константы; поля, чтобы тесты могли их укоротить.
+	stableAfter    time.Duration
+	drainTimeout   time.Duration
+	migrationRetry time.Duration
+
+	// done закрывается в Close; будит все ожидания хаба.
+	done chan struct{}
+	// wake будит паузу reconnectLoop, когда соединение поднял кто-то
+	// другой (subscribe нового канала).
+	wake chan struct{}
+	// wg считает фоновые горутины хаба (для тестов: дождаться полной
+	// остановки после Close). Add — только под mu и только пока хаб не
+	// закрыт.
+	wg sync.WaitGroup
+
+	mu     sync.Mutex
+	closed bool
+	// session — соединение, которое сейчас читает readLoop; nil, если
+	// соединения нет.
+	session *wsSession
+	// next — новое соединение при штатной миграции: welcome уже получен,
+	// подписки Twitch перенёс на него, readLoop дочитывает старое
+	// session и затем переключается. Пока next != nil, актуальный
+	// sessionID — у next.
+	next *wsSession
+	// prevSessionID — сессия, с которой текущую штатно перенесли
+	// (session_reconnect); "" — переноса не было или соединение с тех пор
+	// рвалось. Подписка, созданная запросом на prevSessionID, Twitch'ем
+	// перенесена и принадлежит текущей сессии (см. liveSessionLocked).
+	prevSessionID string
+	// drainUntil — до какого момента дочитывается старое соединение.
+	drainUntil time.Time
+	// migration — идущая попытка подключиться к reconnect_url.
+	migration *migration
+	// connecting — идущая попытка подключения (ensureConnected), чтобы
+	// конкурентные вызовы ждали её, а не набирали второе соединение.
+	connecting *connectAttempt
+	// inflight — соединения в процессе хендшейка; Close закрывает и их.
+	inflight map[net.Conn]struct{}
+	// reconnecting — работает reconnectLoop.
+	reconnecting bool
+	// failures — неудачи подряд для backoff. Сбрасывается только когда
+	// соединение прожило stableAfter.
+	failures int
+	// authNotified — OnAuthRequired уже вызван в этой серии ошибок
+	// авторизации (см. notifyAuthRequired).
+	authNotified bool
 
 	channels map[string]*channelState
 }
 
+// wsSession — одно установленное WebSocket-соединение с полученным
+// session_welcome.
+type wsSession struct {
+	conn      net.Conn
+	br        *bufio.Reader
+	id        string
+	keepalive time.Duration
+	since     time.Time
+}
+
+// connectAttempt — результат идущего подключения; err записывается до
+// закрытия done.
+type connectAttempt struct {
+	done chan struct{}
+	err  error
+}
+
+// migration — попытка штатной миграции; stop закрывается, когда старое
+// соединение умерло и миграция больше не нужна.
+type migration struct {
+	stop chan struct{}
+}
+
 type channelState struct {
-	channel        domain.Channel
+	channel domain.Channel
+	// sessionID — сессия, на которой созданы подписки канала. Не равен
+	// текущему — подписок у канала сейчас нет, их пересоздаст
+	// resubscribeAll. Защищён h.mu, как и ID подписок ниже.
+	sessionID      string
 	subscriptionID string
 	// notificationSubscriptionID — подписка на channel.chat.notification
 	// для этого канала (см. subscribe). Пусто, если её не удалось
@@ -141,10 +254,10 @@ type channelState struct {
 	messages            chan domain.ChatMessage
 	// deletions — отдельный поток "это сообщение удалено" (см.
 	// app.ChatReader.Deletions). Закрывается вместе с messages в
-	// dropChannel.
+	// removeChannelLocked.
 	deletions chan domain.MessageDeletion
 	// modes — поток "режимы чата изменились" (см. app.ChatReader.
-	// ChatModes). Закрывается вместе с messages в dropChannel.
+	// ChatModes). Закрывается вместе с messages в removeChannelLocked.
 	modes chan domain.ChatModes
 	// modesSeen — уже ли пришло хоть одно значение режимов (из
 	// подписки или начального запроса). Начальный запрос идёт
@@ -153,14 +266,33 @@ type channelState struct {
 	modesSeen bool
 }
 
+// subscriptionIDs — все непустые ID подписок канала. Вызывать под h.mu.
+func (s *channelState) subscriptionIDs() []string {
+	var ids []string
+	for _, id := range []string{s.subscriptionID, s.notificationSubscriptionID, s.deleteSubscriptionID, s.modesSubscriptionID} {
+		if id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
 // NewHub создаёт Hub. viewer — авторизованный пользователь, от чьего
 // имени создаются подписки (тот же аккаунт, что отправляет сообщения
 // через Helix).
 func NewHub(subs SubscriptionManager, viewer domain.User) *Hub {
 	return &Hub{
-		subs:     subs,
-		viewer:   viewer,
-		channels: make(map[string]*channelState),
+		subs:           subs,
+		viewer:         viewer,
+		dial:           dialTLS,
+		retryDelay:     reconnectDelay,
+		stableAfter:    stableConnection,
+		drainTimeout:   migrationDrainTimeout,
+		migrationRetry: migrationRetryDelay,
+		done:           make(chan struct{}),
+		wake:           make(chan struct{}, 1),
+		inflight:       make(map[net.Conn]struct{}),
+		channels:       make(map[string]*channelState),
 	}
 }
 
@@ -171,163 +303,235 @@ func (h *Hub) NewReader() app.ChatReader {
 	return &hubReader{hub: h}
 }
 
-// ensureConnected поднимает соединение при первом обращении и
-// блокирует конкурентные вызовы до готовности сессии.
-//
-// Неудача НЕ кэшируется навсегда: если h.connect() вернул ошибку,
-// connectedCh сбрасывается обратно в nil, чтобы следующий вызов —
-// будь то повторный /add или очередная итерация retry-луп в
-// handleDisconnect — реально передёрнул dial заново, а не получил тот
-// же самый протухший результат бесконечно.
-func (h *Hub) ensureConnected() error {
+// Close останавливает хаб: закрывает соединение (Twitch при этом сам
+// удаляет все websocket-подписки, поэтому HTTP-запросов нет), будит и
+// завершает readLoop и переподключение, закрывает потоки всех
+// читателей. После Close subscribe возвращает ошибку, а закрытие
+// читателей не делает запросов к Helix. Идемпотентен, безопасен из любой
+// горутины и не ждёт фоновые горутины (их коллбэки могут ждать
+// вызывающего, например UI-поток).
+func (h *Hub) Close() error {
 	h.mu.Lock()
-	if h.connectedCh != nil {
-		ch := h.connectedCh
+	if h.closed {
 		h.mu.Unlock()
-		<-ch
-		h.mu.Lock()
-		err := h.connectErr
-		h.mu.Unlock()
-		return err
+		return nil
 	}
+	h.closed = true
+	close(h.done)
 
-	h.connectedCh = make(chan struct{})
+	conns := h.detachLocked()
+	for c := range h.inflight {
+		conns = append(conns, c)
+	}
+	for _, s := range h.channels {
+		closeStreams(s)
+	}
+	h.channels = make(map[string]*channelState)
 	h.mu.Unlock()
 
-	err := h.connect()
-
-	h.mu.Lock()
-	h.connectErr = err
-	close(h.connectedCh)
-	if err != nil {
-		h.connectedCh = nil
+	for _, c := range conns {
+		c.Close()
 	}
-	h.mu.Unlock()
-
-	if err == nil {
-		go h.readLoop()
-		if h.OnConnected != nil {
-			h.OnConnected()
-		}
-	}
-
-	return err
-}
-
-func (h *Hub) connect() error {
-	conn, br, sessionID, keepalive, err := dialAndHandshake(defaultHost, defaultPath)
-	if err != nil {
-		return err
-	}
-
-	h.applySession(conn, br, sessionID, keepalive)
 	return nil
 }
 
-// migrateTo выполняет штатную миграцию сессии по session_reconnect:
-// открывает НОВОЕ соединение по reconnectURL, дожидается его
-// собственного session_welcome, и только потом закрывает старое.
-// Подписки при этом не трогаются — Twitch сам переносит их на новую
-// сессию, в отличие от аварийного обрыва.
-func (h *Hub) migrateTo(reconnectURL string) error {
-	u, err := url.Parse(reconnectURL)
-	if err != nil {
-		return fmt.Errorf("parse reconnect_url: %v", err)
+// detachLocked отвязывает от хаба текущее соединение (и новое, если
+// идёт миграция) и останавливает миграцию. Возвращает соединения,
+// которые вызывающий закроет уже вне h.mu. readLoop, увидев, что его
+// соединение больше не h.session, завершится молча.
+func (h *Hub) detachLocked() []net.Conn {
+	var conns []net.Conn
+	if h.session != nil {
+		conns = append(conns, h.session.conn)
+		h.session = nil
 	}
-
-	host := u.Hostname()
-	path := u.RequestURI()
-
-	newConn, newBR, newSessionID, keepalive, err := dialAndHandshake(host, path)
-	if err != nil {
-		return fmt.Errorf("connect to reconnect_url: %v", err)
+	h.prevSessionID = ""
+	if h.next != nil {
+		conns = append(conns, h.next.conn)
+		h.next = nil
 	}
-
-	if oldConn := h.applySession(newConn, newBR, newSessionID, keepalive); oldConn != nil {
-		oldConn.Close()
+	if h.migration != nil {
+		close(h.migration.stop)
+		h.migration = nil
 	}
-
-	return nil
+	return conns
 }
 
-// applySession делает переданное соединение активной WS-сессией
-// хаба под локом и отдаёт то, что было активно до этого (nil при
-// самом первом connect — закрывать там нечего). Закрывать старое
-// соединение или нет и когда — решает вызывающий код: migrateTo ждёт,
-// пока не убедится, что новое соединение уже отвечает (см. её
-// комментарий), прежде чем закрыть старое.
-func (h *Hub) applySession(conn *tls.Conn, br *bufio.Reader, sessionID string, keepalive time.Duration) *tls.Conn {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	old := h.conn
-	h.conn = conn
-	h.br = br
-	h.sessionID = sessionID
-	h.keepaliveTimeout = keepalive
-
-	return old
+// currentSessionIDLocked — sessionID, на котором сейчас надо создавать
+// подписки; "" — соединения нет.
+func (h *Hub) currentSessionIDLocked() string {
+	switch {
+	case h.next != nil:
+		return h.next.id
+	case h.session != nil:
+		return h.session.id
+	}
+	return ""
 }
 
-// currentSessionID отдаёт актуальный на данный момент sessionID под
-// локом — используется, когда подписку нужно ПЕРЕсоздать со свежим
-// значением после того, как первая попытка отклонена из-за гонки с
-// конкурентным реконнектом (см. subscribe/resubscribeAll и комментарии
-// там же).
+// liveSessionLocked — актуальный ID сессии, если подписки, созданные на
+// sessionID, живы: sessionID — текущая сессия или та, с которой её
+// штатно перенесли (запрос мог уйти на старый ID, пока шла миграция, —
+// Twitch переносит и такие подписки). "" — подписки умерли вместе с
+// соединением. Вызывать под h.mu.
+func (h *Hub) liveSessionLocked(sessionID string) string {
+	cur := h.currentSessionIDLocked()
+	if cur == "" || sessionID == "" {
+		return ""
+	}
+	if sessionID == cur || sessionID == h.prevSessionID {
+		return cur
+	}
+	return ""
+}
+
+// currentSessionID — то же под локом.
 func (h *Hub) currentSessionID() string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.sessionID
+	return h.currentSessionIDLocked()
 }
 
-// dialAndHandshake открывает TLS-соединение, проходит WebSocket-
-// хендшейк и дожидается первого сообщения, которое обязано быть
-// session_welcome. Общий код для начального подключения и для
-// миграции на reconnect_url.
-//
-// Весь этот путь (TCP dial + TLS + WS upgrade + ожидание welcome)
-// укладывается в один дедлайн handshakeTimeout — без него зависший на
-// любом из этих шагов dial никогда не вернёт управление вызывающему.
-// Перед возвратом дедлайн снимается: дальше конкретный лимит на каждое
-// чтение выставляет readLoop, исходя из keepalive_timeout_seconds этой
-// конкретной сессии.
-func dialAndHandshake(host, path string) (*tls.Conn, *bufio.Reader, string, time.Duration, error) {
-	dialer := &net.Dialer{Timeout: handshakeTimeout}
-	conn, err := tls.DialWithDialer(dialer, "tcp", host+":443", nettls.DialTLSConfig(host))
-	if err != nil {
-		return nil, nil, "", 0, fmt.Errorf("dial: %v", err)
+// ensureConnected возвращает sessionID живого соединения, при
+// необходимости поднимая его. Конкурентные вызовы ждут одну попытку;
+// её неудача не кэшируется — следующий вызов наберёт заново. fresh —
+// соединение поднял именно этот вызов.
+func (h *Hub) ensureConnected() (sessionID string, fresh bool, err error) {
+	h.mu.Lock()
+	for {
+		if h.closed {
+			h.mu.Unlock()
+			return "", false, errHubClosed
+		}
+		if id := h.currentSessionIDLocked(); id != "" {
+			h.mu.Unlock()
+			return id, false, nil
+		}
+		a := h.connecting
+		if a == nil {
+			break
+		}
+		h.mu.Unlock()
+		select {
+		case <-a.done:
+		case <-h.done:
+		}
+		h.mu.Lock()
+		if a.err != nil && !h.closed {
+			h.mu.Unlock()
+			return "", false, a.err
+		}
 	}
 
-	if err := conn.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
+	a := &connectAttempt{done: make(chan struct{})}
+	h.connecting = a
+	h.mu.Unlock()
+
+	sess, err := h.dialSession(defaultHost, defaultPort, defaultPath)
+
+	h.mu.Lock()
+	h.connecting = nil
+	if err == nil && h.closed {
+		sess.conn.Close()
+		err = errHubClosed
+	}
+	if err == nil {
+		h.session = sess
+		h.wg.Add(1)
+		go h.readLoop(sess)
+		select {
+		case h.wake <- struct{}{}:
+		default:
+		}
+	}
+	a.err = err
+	close(a.done)
+	h.mu.Unlock()
+
+	if err != nil {
+		return "", false, err
+	}
+	return sess.id, true, nil
+}
+
+// dialTLS — настоящий транспорт: TLS поверх TCP с корневыми
+// сертификатами nettls. Таймаут dialer'а покрывает и TLS-хендшейк.
+func dialTLS(host, port string) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: handshakeTimeout}
+	return tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(host, port), nettls.DialTLSConfig(host))
+}
+
+// dialSession открывает соединение, проходит WebSocket-хендшейк и
+// дожидается первого сообщения, которое обязано быть session_welcome.
+// Общий код для начального подключения и для миграции на
+// reconnect_url.
+//
+// Весь путь после dial (WS upgrade + ожидание welcome) укладывается в
+// один дедлайн handshakeTimeout. Перед возвратом дедлайн снимается:
+// дальше лимит на каждое чтение выставляет readLoop, исходя из
+// keepalive_timeout_seconds этой сессии. Пока идёт хендшейк,
+// соединение числится в h.inflight, чтобы Close мог его прервать.
+func (h *Hub) dialSession(host, port, path string) (*wsSession, error) {
+	conn, err := h.dial(host, port)
+	if err != nil {
+		return nil, fmt.Errorf("dial: %v", err)
+	}
+
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
 		conn.Close()
-		return nil, nil, "", 0, fmt.Errorf("set handshake deadline: %v", err)
+		return nil, errHubClosed
+	}
+	h.inflight[conn] = struct{}{}
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		delete(h.inflight, conn)
+		h.mu.Unlock()
+	}()
+
+	sess, err := handshakeSession(conn, host, port, path)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return sess, nil
+}
+
+func handshakeSession(conn net.Conn, host, port, path string) (*wsSession, error) {
+	if err := conn.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
+		return nil, fmt.Errorf("set handshake deadline: %v", err)
+	}
+
+	hostHeader := host
+	if port != defaultPort {
+		hostHeader = net.JoinHostPort(host, port)
 	}
 
 	br := bufio.NewReader(conn)
-	if err := performHandshake(conn, br, host, path); err != nil {
-		conn.Close()
-		return nil, nil, "", 0, fmt.Errorf("handshake: %v", err)
+	if err := performHandshake(conn, br, hostHeader, path); err != nil {
+		return nil, fmt.Errorf("handshake: %v", err)
 	}
 
 	msg, err := readMessage(br, conn)
 	if err != nil {
-		conn.Close()
-		return nil, nil, "", 0, fmt.Errorf("read welcome: %v", err)
+		return nil, fmt.Errorf("read welcome: %v", err)
 	}
 
 	var welcome eventSubEnvelope
-	if err := json.Unmarshal([]byte(msg), &welcome); err != nil {
-		conn.Close()
-		return nil, nil, "", 0, fmt.Errorf("decode welcome: %v", err)
+	if err := json.Unmarshal(msg, &welcome); err != nil {
+		return nil, fmt.Errorf("decode welcome: %v", err)
 	}
 	if welcome.Metadata.MessageType != "session_welcome" {
-		conn.Close()
-		return nil, nil, "", 0, fmt.Errorf("unexpected first message type: %s", welcome.Metadata.MessageType)
+		return nil, fmt.Errorf("unexpected first message type: %s", welcome.Metadata.MessageType)
+	}
+	if welcome.Payload.Session.ID == "" {
+		return nil, errors.New("session_welcome без id сессии")
 	}
 
 	if err := conn.SetDeadline(time.Time{}); err != nil {
-		conn.Close()
-		return nil, nil, "", 0, fmt.Errorf("clear handshake deadline: %v", err)
+		return nil, fmt.Errorf("clear handshake deadline: %v", err)
 	}
 
 	keepalive := time.Duration(welcome.Payload.Session.KeepaliveTimeoutSeconds) * time.Second
@@ -335,38 +539,62 @@ func dialAndHandshake(host, path string) (*tls.Conn, *bufio.Reader, string, time
 		keepalive = defaultKeepaliveTimeout
 	}
 
-	return conn, br, welcome.Payload.Session.ID, keepalive, nil
+	return &wsSession{
+		conn:      conn,
+		br:        br,
+		id:        welcome.Payload.Session.ID,
+		keepalive: keepalive,
+		since:     time.Now(),
+	}, nil
 }
 
 // readLoop работает в отдельной горутине на весь срок жизни
-// соединения: разбирает входящие сообщения по message_type и
-// раздаёт notification'ы подписанным каналам.
-func (h *Hub) readLoop() {
-	for {
-		h.mu.Lock()
-		br := h.br
-		conn := h.conn
-		keepalive := h.keepaliveTimeout
-		h.mu.Unlock()
+// соединения (включая штатные миграции): разбирает входящие сообщения
+// по message_type и раздаёт notification'ы подписанным каналам. При
+// аварийном обрыве в этой же горутине идёт переподключение.
+func (h *Hub) readLoop(cur *wsSession) {
+	defer h.wg.Done()
 
+	seen := newRecentIDs(dedupWindow)
+
+	for {
 		// Если за keepalive-интервал этой сессии (плюс запас) не
 		// пришло вообще ничего, даже штатный session_keepalive —
 		// соединение мертво. Без этого дедлайна тихо оборвавшееся
-		// (без RST/FIN) TCP-соединение висело бы в io.ReadFull
-		// навсегда, и реконнект никогда бы не запустился.
-		if err := conn.SetReadDeadline(time.Now().Add(keepalive + keepaliveGrace)); err != nil {
-			h.handleDisconnect()
+		// (без RST/FIN) TCP-соединение висело бы в чтении навсегда.
+		// Во время миграции старое соединение дочитывается только до
+		// drainUntil. Дедлайн ставится под h.mu, чтобы не разойтись с
+		// migrate, который ставит drainUntil из другой горутины.
+		h.mu.Lock()
+		if h.session != cur {
+			// Соединение отвязали намеренно: Close или ушёл последний
+			// канал.
+			h.mu.Unlock()
+			cur.conn.Close()
 			return
 		}
+		deadline := time.Now().Add(cur.keepalive + keepaliveGrace)
+		if h.next != nil {
+			deadline = h.drainUntil
+		}
+		err := cur.conn.SetReadDeadline(deadline)
+		h.mu.Unlock()
 
-		msg, err := readMessage(br, conn)
+		var msg []byte
+		if err == nil {
+			msg, err = readMessage(cur.br, cur.conn)
+		}
 		if err != nil {
-			h.handleDisconnect()
+			if next := h.finishMigration(cur); next != nil {
+				cur = next
+				continue
+			}
+			h.connectionLost(cur, err)
 			return
 		}
 
 		var env eventSubEnvelope
-		if err := json.Unmarshal([]byte(msg), &env); err != nil {
+		if err := json.Unmarshal(msg, &env); err != nil {
 			continue // повреждённое сообщение — пропускаем, не роняем всё соединение
 		}
 
@@ -374,20 +602,214 @@ func (h *Hub) readLoop() {
 		case "session_keepalive":
 			// соединение живо, действий не требуется
 		case "notification":
-			h.dispatch(env)
-		case "session_reconnect":
-			if err := h.migrateTo(env.Payload.Session.ReconnectURL); err != nil {
-				// Штатная миграция не удалась — падаем в обычный
-				// аварийный путь с пересозданием подписок, это хуже,
-				// но не оставляет пользователя вообще без чата.
-				h.handleDisconnect()
-				return
+			if seen.add(env.Metadata.MessageID) {
+				h.dispatch(env)
 			}
-			// h.conn/h.br уже обновлены migrateTo — следующая итерация
-			// этого же цикла продолжит чтение из новой сессии.
+		case "session_reconnect":
+			h.startMigration(cur, env.Payload.Session.ReconnectURL)
 		case "revocation":
-			h.handleRevocation(env)
+			if seen.add(env.Metadata.MessageID) {
+				h.handleRevocation(env)
+			}
 		}
+	}
+}
+
+// recentIDs — последние n ID доставок: кольцевой буфер + множество.
+// Используется только горутиной readLoop, лок не нужен.
+type recentIDs struct {
+	ring []string
+	pos  int
+	set  map[string]struct{}
+}
+
+func newRecentIDs(n int) *recentIDs {
+	return &recentIDs{ring: make([]string, n), set: make(map[string]struct{}, n)}
+}
+
+// add запоминает id и сообщает, новый ли он. Пустой id всегда новый.
+func (r *recentIDs) add(id string) bool {
+	if id == "" {
+		return true
+	}
+	if _, dup := r.set[id]; dup {
+		return false
+	}
+	if old := r.ring[r.pos]; old != "" {
+		delete(r.set, old)
+	}
+	r.ring[r.pos] = id
+	r.pos = (r.pos + 1) % len(r.ring)
+	r.set[id] = struct{}{}
+	return true
+}
+
+// parseReconnectURL проверяет reconnect_url из session_reconnect и
+// разбирает его на host, port (по умолчанию 443) и путь.
+func parseReconnectURL(raw string) (host, port, path string, err error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", "", "", fmt.Errorf("reconnect_url %q: %v", raw, err)
+	}
+	if u.Scheme != "wss" {
+		return "", "", "", fmt.Errorf("reconnect_url %q: схема не wss", raw)
+	}
+	host = u.Hostname()
+	if host == "" {
+		return "", "", "", fmt.Errorf("reconnect_url %q: пустой host", raw)
+	}
+	port = u.Port()
+	if port == "" {
+		port = defaultPort
+	}
+	return host, port, u.RequestURI(), nil
+}
+
+// startMigration запускает штатную миграцию по session_reconnect: новое
+// соединение набирается в отдельной горутине, а readLoop тем временем
+// продолжает читать старое — Twitch шлёт туда события, пока новое не
+// получит welcome. Подписки не трогаются: Twitch сам переносит их.
+func (h *Hub) startMigration(cur *wsSession, reconnectURL string) {
+	host, port, path, err := parseReconnectURL(reconnectURL)
+	if err != nil {
+		// Мигрировать некуда. Старое соединение Twitch закроет сам
+		// (4004), дальше — обычное переподключение.
+		log.Printf("EventSub: миграция невозможна: %v", err)
+		return
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed || h.session != cur || h.migration != nil || h.next != nil {
+		return
+	}
+	m := &migration{stop: make(chan struct{})}
+	h.migration = m
+	h.wg.Add(1)
+	go h.migrate(cur, m, host, port, path)
+}
+
+// migrate подключается к reconnect_url, повторяя попытки, пока старое
+// соединение живо. После welcome на новом соединении подписки каналов
+// переходят на новую сессию, а старому соединению ставится короткий
+// дедлайн дочитывания (см. readLoop, finishMigration).
+func (h *Hub) migrate(old *wsSession, m *migration, host, port, path string) {
+	defer h.wg.Done()
+
+	for attempt := 1; ; attempt++ {
+		next, err := h.dialSession(host, port, path)
+
+		h.mu.Lock()
+		if h.migration != m {
+			h.mu.Unlock()
+			if next != nil {
+				next.conn.Close()
+			}
+			return
+		}
+		if err == nil {
+			h.migration = nil
+			h.next = next
+			h.prevSessionID = old.id
+			h.drainUntil = time.Now().Add(h.drainTimeout)
+			for _, s := range h.channels {
+				if s.sessionID == old.id {
+					s.sessionID = next.id
+				}
+			}
+			_ = old.conn.SetReadDeadline(h.drainUntil)
+			h.mu.Unlock()
+			log.Printf("EventSub: сессия перенесена на новое соединение")
+			return
+		}
+		if attempt >= migrationAttempts {
+			h.migration = nil
+			h.mu.Unlock()
+			log.Printf("EventSub: миграция не удалась (%d попыток): %v; ждём закрытия старого соединения", attempt, err)
+			return
+		}
+		h.mu.Unlock()
+
+		log.Printf("EventSub: миграция, попытка %d: %v", attempt, err)
+		if !h.sleep(h.migrationRetry, m.stop) {
+			return
+		}
+	}
+}
+
+// finishMigration вызывается readLoop, когда чтение старого соединения
+// закончилось. Если новое соединение уже готово, делает его текущим,
+// закрывает старое и отдаёт новое для чтения; иначе nil.
+func (h *Hub) finishMigration(cur *wsSession) *wsSession {
+	h.mu.Lock()
+	if h.session != cur || h.next == nil {
+		h.mu.Unlock()
+		return nil
+	}
+	next := h.next
+	h.session = next
+	h.next = nil
+	h.mu.Unlock()
+
+	cur.conn.Close()
+	return next
+}
+
+// connectionLost — аварийный обрыв соединения cur (ошибка чтения,
+// протокола, close-фрейм, keepalive). Закрывает сокет, сбрасывает
+// сессию и, если есть каналы, переподключается в этой же горутине.
+func (h *Hub) connectionLost(cur *wsSession, reason error) {
+	h.mu.Lock()
+	if h.session != cur {
+		// Отвязали намеренно (Close, ушёл последний канал) — это не
+		// авария.
+		h.mu.Unlock()
+		cur.conn.Close()
+		return
+	}
+	h.session = nil
+	h.prevSessionID = ""
+	if h.migration != nil {
+		close(h.migration.stop)
+		h.migration = nil
+	}
+	lived := time.Since(cur.since)
+	if lived >= h.stableAfter {
+		h.failures = 0
+	}
+	hasChannels := len(h.channels) > 0
+	startLoop := hasChannels && !h.reconnecting
+	if startLoop {
+		h.reconnecting = true
+	}
+	h.mu.Unlock()
+
+	cur.conn.Close()
+	log.Printf("EventSub: соединение оборвалось (прожило %v): %v", lived.Round(time.Second), reason)
+
+	if !hasChannels {
+		// Без каналов соединение не нужно: следующее поднимет subscribe.
+		return
+	}
+	if h.OnDisconnected != nil {
+		h.OnDisconnected()
+	}
+	if startLoop {
+		h.reconnectLoop(lived < h.stableAfter)
+	}
+}
+
+// sleep ждёт d; false — если раньше закрылся хаб или stop.
+func (h *Hub) sleep(d time.Duration, stop <-chan struct{}) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-h.done:
+		return false
+	case <-stop:
+		return false
 	}
 }
 
@@ -517,8 +939,16 @@ func sendModesLocked(state *channelState, modes domain.ChatModes) {
 // только об ИЗМЕНЕНИЯХ) и отдаёт их потребителю, если за это время не
 // пришло более свежее событие по подписке и канал не закрыли. Сбой
 // запроса не критичен: плашки просто появятся с первым изменением.
-// Сеть — вне h.mu, как и везде в хабе.
+// Сеть — вне h.mu, как и везде в хабе; после Close и для уже
+// закрытого канала запроса нет.
 func (h *Hub) loadInitialModes(state *channelState) {
+	h.mu.Lock()
+	gone := h.closed || h.channels[state.channel.ID] != state
+	h.mu.Unlock()
+	if gone {
+		return
+	}
+
 	modes, err := h.subs.GetChatModes(state.channel)
 	if err != nil {
 		log.Printf("режимы чата канала %s: %v", state.channel.Name, err)
@@ -559,260 +989,123 @@ func reconnectDelay(attempt int) time.Duration {
 	return d
 }
 
-func (h *Hub) handleDisconnect() {
-	h.mu.Lock()
-	h.conn = nil
-	h.br = nil
-	h.connectedCh = nil
-	h.mu.Unlock()
+// reconnectLoop переподключается после аварийного обрыва и пересоздаёт
+// подписки каналов (их обрыв, в отличие от штатной миграции, не
+// переживает). Работает, пока есть каналы без подписок на текущей
+// сессии; временные сбои Helix повторяет с тем же backoff. Пауза
+// прерывается Close или тем, что соединение поднял subscribe нового
+// канала. waitFirst — начать с паузы (соединение прожило слишком мало).
+func (h *Hub) reconnectLoop(waitFirst bool) {
+	// lastSession — сессия, с которой работала прошлая итерация: если к
+	// паузе уже есть другая, её поднял subscribe и ждать незачем.
+	lastSession := ""
+	for {
+		if waitFirst {
+			h.mu.Lock()
+			attempt := h.failures
+			h.failures++
+			h.mu.Unlock()
 
-	if h.OnDisconnected != nil {
-		h.OnDisconnected()
-	}
+			delay := h.retryDelay(attempt)
+			log.Printf("EventSub: переподключение через %v (попытка %d)", delay, attempt+1)
+			if !h.pauseReconnect(delay, lastSession) {
+				h.stopReconnecting()
+				return
+			}
+		}
+		waitFirst = true
 
-	// Аварийный обрыв — в отличие от штатного session_reconnect,
-	// подписки его не переживают. Переподключаемся и пересоздаём
-	// подписки на все каналы, которые были активны.
-	for attempt := 0; ; attempt++ {
-		err := h.ensureConnected()
-		if err == nil {
-			h.resubscribeAll()
+		h.mu.Lock()
+		if h.closed || len(h.channels) == 0 {
+			h.reconnecting = false
+			h.mu.Unlock()
 			return
 		}
+		h.mu.Unlock()
 
-		delay := reconnectDelay(attempt)
-		log.Printf("переподключение к EventSub не удалось (попытка %d): %v; повтор через %v", attempt+1, err, delay)
-		time.Sleep(delay)
-	}
-}
-
-func (h *Hub) resubscribeAll() {
-	h.mu.Lock()
-	states := make([]*channelState, 0, len(h.channels))
-	for _, s := range h.channels {
-		states = append(states, s)
-	}
-	sessionID := h.sessionID
-	h.mu.Unlock()
-
-	for _, s := range states {
-		subID, err := h.subs.CreateChatSubscription(sessionID, s.channel, h.viewer)
+		sessionID, _, err := h.ensureConnected()
 		if err != nil {
-			// Тот же приём, что и в subscribe(): сессия могла смениться
-			// уже ПОСЛЕ того, как мы её захватили выше — при переборе
-			// нескольких каналов подряд шанс попасть именно в этот
-			// момент чуть выше, чем при подписке на один канал, поэтому
-			// проверяем на каждой неудаче, а не только один раз в
-			// начале функции.
-			freshSessionID := h.currentSessionID()
-			if freshSessionID != sessionID {
-				sessionID = freshSessionID
-				subID, err = h.subs.CreateChatSubscription(sessionID, s.channel, h.viewer)
+			if err == errHubClosed {
+				h.stopReconnecting()
+				return
 			}
-		}
-		if err != nil {
-			// Не удалось пересоздать подписку — канал остался бы
-			// висеть в реестре с подпиской от уже закрытой сессии,
-			// то есть тихо перестал бы получать сообщения без единого
-			// намёка пользователю. Вместо этого убираем его тем же
-			// путём, что и при явном отзыве, и сообщаем наружу.
-			if state, ok := h.dropChannel(s.channel.ID); ok && h.OnResubscribeFailed != nil {
-				h.OnResubscribeFailed(state.channel, err)
-			}
+			log.Printf("EventSub: переподключение не удалось: %v", err)
 			continue
 		}
 
-		// Уведомления — необязательная часть (см. subscribe): провал
-		// тут не роняет канал целиком, просто он временно останется
-		// без системных уведомлений до следующего реконнекта.
-		notifID, err := h.subs.CreateChatNotificationSubscription(sessionID, s.channel, h.viewer)
-		if err != nil {
-			log.Printf("подписка на уведомления канала %s: %v", s.channel.Name, err)
-		}
-
-		// Удаления сообщений — та же необязательность.
-		deleteID, err := h.subs.CreateChatMessageDeleteSubscription(sessionID, s.channel, h.viewer)
-		if err != nil {
-			log.Printf("подписка на удаление сообщений канала %s: %v", s.channel.Name, err)
-		}
-
-		// Режимы чата — та же необязательность.
-		modesID, err := h.subs.CreateChatSettingsSubscription(sessionID, s.channel, h.viewer)
-		if err != nil {
-			log.Printf("подписка на режимы чата канала %s: %v", s.channel.Name, err)
-		}
+		lastSession = sessionID
+		h.resubscribeAll(sessionID)
 
 		h.mu.Lock()
-		s.subscriptionID = subID
-		s.notificationSubscriptionID = notifID
-		s.deleteSubscriptionID = deleteID
-		s.modesSubscriptionID = modesID
-		// Пока соединения не было, режимы могли поменяться, а события
-		// мы не получали — запрашиваем состояние заново.
-		s.modesSeen = false
-		h.mu.Unlock()
-
-		go h.loadInitialModes(s)
-	}
-}
-
-// dropChannel убирает канал из реестра и закрывает его канал
-// сообщений — общий финальный шаг для трёх разных путей, которыми
-// канал может перестать быть частью хаба: явный отзыв подписки
-// Twitch'ем (handleRevocation), провал пересоздания подписки после
-// аварийного реконнекта (resubscribeAll) и ручной unsubscribe. ok=false,
-// если канал уже не был в реестре (например, гонка с параллельным
-// Remove) — в этом случае вызывающий код не должен звать колбэки
-// повторно.
-func (h *Hub) dropChannel(channelID string) (*channelState, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	state, ok := h.channels[channelID]
-	if !ok {
-		return nil, false
-	}
-	delete(h.channels, channelID)
-	close(state.messages)
-	close(state.deletions)
-	close(state.modes)
-	return state, true
-}
-
-// handleRevocation убирает канал из реестра при отзыве подписки не по
-// нашей инициативе. helix.DeleteSubscription намеренно не вызывается —
-// подписки на стороне Twitch уже нет, повторное удаление бессмысленно.
-func (h *Hub) handleRevocation(env eventSubEnvelope) {
-	broadcasterID := env.Payload.Subscription.Condition.BroadcasterUserID
-	if broadcasterID == "" {
-		return
-	}
-
-	state, ok := h.dropChannel(broadcasterID)
-	if ok && h.OnRevoked != nil {
-		h.OnRevoked(state.channel, env.Payload.Subscription.Status)
-	}
-}
-
-// subscribe добавляет канал в реестр хаба и создаёт EventSub-подписку.
-func (h *Hub) subscribe(channel domain.Channel) (*channelState, error) {
-	if err := h.ensureConnected(); err != nil {
-		return nil, fmt.Errorf("connect: %v", err)
-	}
-
-	h.mu.Lock()
-	if existing, ok := h.channels[channel.ID]; ok {
-		h.mu.Unlock()
-		return existing, nil
-	}
-	sessionID := h.sessionID
-	h.mu.Unlock()
-
-	subID, err := h.subs.CreateChatSubscription(sessionID, channel, h.viewer)
-	if err != nil {
-		// Между чтением sessionID выше и этим HTTP-вызовом сессия могла
-		// успеть смениться: конкурентный реконнект в другой горутине
-		// (см. applySession) обновляет h.sessionID независимо от того,
-		// что мы уже собрались с ним делать, и Twitch в этом случае
-		// просто отклонит подписку как созданную на неактуальную сессию
-		// — отличить эту причину от любой другой ошибки иначе, чем по
-		// факту совпадения/несовпадения sessionID, нечем: у Twitch нет
-		// отдельного машиночитаемого кода именно под неё.
-		//
-		// Если sessionID и правда сменился — один повтор со свежим
-		// значением закрывает практически всё окно гонки (оно и так
-		// узкое, миллисекунды между Unlock и HTTP-вызовом; поймать в
-		// него ещё и ВТОРОЙ реконнект подряд было бы уже статистической
-		// аномалией). Если НЕ сменился — retry не делаем вовсе: это
-		// была бы просто трата ещё одного HTTP-вызова на ошибку с
-		// совсем другой причиной (сеть, невалидный канал и т.п.), где
-		// повтор ничего не изменит.
-		freshSessionID := h.currentSessionID()
-		if freshSessionID == sessionID {
-			return nil, fmt.Errorf("create subscription: %v", err)
+		if h.closed {
+			h.reconnecting = false
+			h.mu.Unlock()
+			return
 		}
+		if len(h.channels) == 0 {
+			// Все каналы ушли, пока переподписывались: соединение не
+			// нужно.
+			h.reconnecting = false
+			conns := h.detachLocked()
+			h.mu.Unlock()
+			for _, c := range conns {
+				c.Close()
+			}
+			return
+		}
+		if h.allSubscribedLocked() {
+			h.reconnecting = false
+			h.mu.Unlock()
+			if h.OnConnected != nil {
+				h.OnConnected()
+			}
+			return
+		}
+		h.mu.Unlock()
+	}
+}
 
-		sessionID = freshSessionID
-		subID, err = h.subs.CreateChatSubscription(sessionID, channel, h.viewer)
-		if err != nil {
-			return nil, fmt.Errorf("create subscription: %v", err)
+// pauseReconnect ждёт d или пробуждения через h.wake (соединение поднял
+// subscribe). Сигнал, оставшийся от прошлых подключений, сначала
+// сбрасывается — иначе пауза пропускалась бы без повода; соединение,
+// поднятое до начала паузы (сессия не lastSession), видно по
+// h.session. false — хаб закрыт.
+func (h *Hub) pauseReconnect(d time.Duration, lastSession string) bool {
+	select {
+	case <-h.wake:
+	default:
+	}
+	if id := h.currentSessionID(); id != "" && id != lastSession {
+		return true
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-h.wake:
+		return true
+	case <-h.done:
+		return false
+	}
+}
+
+func (h *Hub) stopReconnecting() {
+	h.mu.Lock()
+	h.reconnecting = false
+	h.mu.Unlock()
+}
+
+// allSubscribedLocked — у всех каналов есть подписки на текущей сессии.
+func (h *Hub) allSubscribedLocked() bool {
+	id := h.currentSessionIDLocked()
+	if id == "" {
+		return false
+	}
+	for _, s := range h.channels {
+		if s.sessionID != id {
+			return false
 		}
 	}
-
-	// Уведомления (подписки, рейды, объявления и т.п.) — отдельная
-	// подписка поверх той же сессии и того же scope (см.
-	// helix.Client.CreateChatNotificationSubscription). Необязательная:
-	// если она не удалась, канал всё равно открывается и работает —
-	// просто без системных уведомлений, а не совсем.
-	notifID, err := h.subs.CreateChatNotificationSubscription(sessionID, channel, h.viewer)
-	if err != nil {
-		log.Printf("подписка на уведомления канала %s: %v", channel.Name, err)
-	}
-
-	// Удаления сообщений — та же логика необязательности, что и у
-	// уведомлений выше (см. helix.Client.CreateChatMessageDeleteSubscription).
-	deleteID, err := h.subs.CreateChatMessageDeleteSubscription(sessionID, channel, h.viewer)
-	if err != nil {
-		log.Printf("подписка на удаление сообщений канала %s: %v", channel.Name, err)
-	}
-
-	// Режимы чата (только смайлики, только подписчики и т.п.) — та же
-	// необязательность (см. helix.Client.CreateChatSettingsSubscription).
-	modesID, err := h.subs.CreateChatSettingsSubscription(sessionID, channel, h.viewer)
-	if err != nil {
-		log.Printf("подписка на режимы чата канала %s: %v", channel.Name, err)
-	}
-
-	state := &channelState{
-		channel:                    channel,
-		subscriptionID:             subID,
-		notificationSubscriptionID: notifID,
-		deleteSubscriptionID:       deleteID,
-		modesSubscriptionID:        modesID,
-		messages:                   make(chan domain.ChatMessage, messageBufferSize),
-		deletions:                  make(chan domain.MessageDeletion, messageBufferSize),
-		modes:                      make(chan domain.ChatModes, messageBufferSize),
-	}
-
-	h.mu.Lock()
-	h.channels[channel.ID] = state
-	h.mu.Unlock()
-
-	// Подписка уже создана, канал в реестре — теперь можно узнать
-	// начальное состояние (порядок именно такой, чтобы не пропустить
-	// изменение между запросом и подпиской).
-	go h.loadInitialModes(state)
-
-	return state, nil
-}
-
-// unsubscribe удаляет подписку, убирает канал из реестра и закрывает
-// его канал сообщений.
-func (h *Hub) unsubscribe(channelID string) error {
-	state, ok := h.dropChannel(channelID)
-	if !ok {
-		return nil
-	}
-
-	err := h.subs.DeleteSubscription(state.subscriptionID)
-
-	h.deleteIfSet(state.notificationSubscriptionID, &err)
-	h.deleteIfSet(state.deleteSubscriptionID, &err)
-	h.deleteIfSet(state.modesSubscriptionID, &err)
-
-	return err
-}
-
-// deleteIfSet удаляет необязательную подписку (notification/delete —
-// могли не создаться в subscribe, тогда subID пуст) и, если она
-// вообще была, обновляет *err — но только если он ещё nil: первая
-// ошибка побеждает, остальные на её фоне уже не так важны, чтобы
-// затирать ими исходную причину.
-func (h *Hub) deleteIfSet(subID string, err *error) {
-	if subID == "" {
-		return
-	}
-	if e := h.subs.DeleteSubscription(subID); e != nil && *err == nil {
-		*err = e
-	}
+	return true
 }

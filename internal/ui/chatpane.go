@@ -8,6 +8,7 @@ import (
 	"log"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/lxn/walk"
 	"github.com/lxn/win"
@@ -104,14 +105,9 @@ type chatPane struct {
 	// когда-либо запущенных читателей, а не в рамках одного канала).
 	nextWatchGen uint64
 
-	// viewer — авторизованный пользователь. Используется только для
-	// подсветки сообщений с упоминанием (см. isMentioned) — нулевое
-	// значение (пустой domain.User, до успешного входа) просто никогда
-	// ни с чем не совпадает.
-
 	// fetchIcon — общий с sidebar способ "скачать+декодировать картинку
 	// по URL" (см. ui.ImageFetcher), здесь используется только для
-	// иконок бейджей (см. resolveBadge/ensureBadgeIcon).
+	// иконок бейджей (см. resolveChatBadge/ensureBadgeIcon).
 	fetchIcon ImageFetcher
 
 	// badgeURLs — кэш каталога бейджей по каждому каналу (по ID):
@@ -138,22 +134,29 @@ type chatPane struct {
 	// случае просто ищет только по каталогу канала.
 	globalBadges map[domain.Badge]string
 
-	// badgeIcons — кэш уже скачанных иконок бейджей, ключ — URL
-	// картинки, а НЕ пара (channelID, Badge): глобальные бейджи
-	// (модератор, Prime и т.п.) — одна и та же картинка на всех
-	// каналах, кэш по URL не тянет её заново для второго открытого
-	// чата.
-	badgeIcons map[string]*walk.Bitmap
-	// badgeIconsInFlight — тот же приём, что badgeURLsInFlight, только
-	// для отдельных иконок, а не каталога целиком.
+	// badgeIcons — кэш уже скачанных иконок бейджей по URL картинки (а
+	// не по каналу): глобальные бейджи одинаковы во всех каналах.
+	badgeIcons map[string]badgeIcon
+	// badgeIconsInFlight — какие иконки прямо сейчас грузятся.
 	badgeIconsInFlight pendingSet
+	// badgeFailures — неудавшиеся загрузки иконок: до retryAt повторно не
+	// пробуем (без сети или на 404 иначе каждая отрисовка порождала бы
+	// запрос и строку в журнале).
+	badgeFailures map[string]fetchFailure
+	// badgeWanted — иконки, которых не хватило при последней отрисовке.
+	// paint сеть не трогает: загрузка ставится в очередь после отрисовки
+	// (см. requestBadgeIcons).
+	badgeWanted         map[string]bool
+	badgeFetchScheduled bool
 
-	// displayedChannelID — какой канал сейчас реально показан в view.
-	// Единственный источник правды об этом (раньше appendMessage
-	// параллельно спрашивал ещё и workspace.Active() — см. forget:
-	// после ChatWorkspace.Remove тот уже не знает про удалённый канал,
-	// а chatPane в этот момент ещё должен решить, чистить ли видимую
-	// область).
+	// closed — приложение завершается: события из фоновых горутин больше
+	// не применяются.
+	closed bool
+
+	// displayedChannelID — какой канал сейчас показан в view. Единственный
+	// источник правды: workspace.Active() после ChatWorkspace.Remove уже
+	// не знает про удалённый канал, а forget ещё должен решить, чистить ли
+	// видимую область.
 	displayedChannelID string
 
 	// modes — последние известные режимы чата по каналам (см.
@@ -213,26 +216,24 @@ func newChatPane(status statusReporter, fetchIcon ImageFetcher) *chatPane {
 		watching:            make(map[string]uint64),
 		badgeURLs:           make(map[string]map[domain.Badge]string),
 		badgeURLsInFlight:   make(pendingSet),
-		badgeIcons:          make(map[string]*walk.Bitmap),
+		badgeIcons:          make(map[string]badgeIcon),
 		badgeIconsInFlight:  make(pendingSet),
+		badgeFailures:       make(map[string]fetchFailure),
+		badgeWanted:         make(map[string]bool),
 		chatters:            make(map[string]*domain.ChatterSet),
 		mentionStart:        -1,
 		mentionAutocomplete: true,
 	}
-	p.view = newChatView(p.startReply, p.openProfile, p.resolveBadge)
+	p.view = newChatView(p.startReply, p.openProfile, p.resolveChatBadge)
 	return p
 }
 
-// attachMentionPopup создаёт попап автодополнения "@..." — вызывать
-// нужно только после того, как у главного окна появился настоящий hwnd
-// (см. chatpage.go, там же, где chatPane.view.attach()), owner
-// раньше этого момента просто не существует.
-// attachMentionPopup довключает попап автодополнения "@..." уже после
-// того, как declarative-дерево создало и owner (главное окно), и само
-// поле ввода — раньше этого момента не на что вешать WS_POPUP с
-// owner'ом и не с чем сверять фокус чуть ниже.
+// attachMentionPopup создаёт попап автодополнения "@..." — после того, как
+// declarative-дерево создало главное окно (owner попапа) и поле ввода.
+// Попап рисуется тем же шрифтом, что и поле ввода.
 func (p *chatPane) attachMentionPopup(owner win.HWND) {
-	p.mentionPopup = newMentionPopup(owner)
+	font := win.HFONT(win.SendMessage(p.input.Handle(), win.WM_GETFONT, 0, 0))
+	p.mentionPopup = newMentionPopup(owner, font)
 
 	// Закрываем попап, когда поле ввода теряет клавиатурный фокус —
 	// и по клику мимо (на сайдбар/чат внутри того же окна), и по
@@ -270,37 +271,20 @@ func (p *chatPane) setSession(session *Session) {
 				return
 			}
 			p.globalBadges = badges
-
-			// Сообщения с глобальными бейджами могли уже отрисоваться
-			// без них — пересчитываем показанный сейчас канал (тот же
-			// приём, что и в ensureBadgeCatalog/ensureBadgeIcon).
-			// false — не прыгать в низ, если читают историю выше (см.
-			// chatView.setLines).
-			if p.displayedChannelID != "" {
-				p.view.setLines(p.history[p.displayedChannelID], false)
-			}
+			// Место под бейджи зарезервировано заранее — достаточно
+			// перерисовать.
+			p.view.refresh()
 		})
 	}()
 }
 
-// Shutdown освобождает сетевые ресурсы workspace перед выходом из
-// приложения (см. MainWindow, пункт меню трея "Закрыть") — реальное
-// закрытие подписок EventSub (HTTP DeleteSubscription на каждый
-// открытый канал), а не просто "процесс убит, Twitch сам разберётся по
-// таймауту". До этого вызова такого закрытия не было вообще: ни один
-// путь выхода не доходил до ChatWorkspace.Close() ни разу, и открытые
-// подписки при каждом закрытии просто бросались недообработанными.
-//
-// p.session == nil — сюда можно дойти, даже если пользователь так и не
-// вошёл (setSession вызывается только после успешного входа) — тогда
-// закрывать нечего.
+// Shutdown останавливает работу UI-части чата перед выходом: события из
+// фоновых горутин больше не применяются, попап закрывается. Сами чаты,
+// хаб и workspace закрывает composition root после выхода из цикла
+// сообщений — здесь сети нет.
 func (p *chatPane) Shutdown() {
-	if p.session == nil {
-		return
-	}
-	if err := p.session.Workspace.Close(); err != nil {
-		log.Println("закрыть чаты при выходе:", err)
-	}
+	p.closed = true
+	p.closeMentionPopup()
 }
 
 // openProfile открывает окно профиля автора строки (пункт "Профиль
@@ -314,7 +298,7 @@ func (p *chatPane) openProfile(line chatLine) {
 
 	showProfileDialog(p.window, profileDialogData{
 		line:         line,
-		resolveBadge: p.resolveBadge,
+		resolveBadge: p.resolveFullBadge,
 		twitch:       p.session.Twitch,
 		fetchImage:   p.fetchIcon,
 	})
@@ -328,14 +312,17 @@ func (p *chatPane) openProfile(line chatLine) {
 // каналу (сообщение оттуда), и отправка такого ответа уже в другой,
 // открытый позже канал была бы невалидным запросом к Twitch, а не
 // просто путаницей в интерфейсе.
+//
+// Повторный выбор уже показанного канала (восстановление выделения после
+// перестройки списка, см. sidebar.restoreSelection) ничего не сбрасывает.
 func (p *chatPane) showChannel(channelID string) {
+	if channelID == p.displayedChannelID {
+		return
+	}
 	p.cancelReply()
 	p.closeMentionPopup()
 	p.displayedChannelID = channelID
-	// true — принудительно в низ: scrollTop сейчас ещё от ДРУГОГО,
-	// прежде показанного канала, сохранять его тут было бы бессмысленно
-	// (см. chatView.setLines).
-	p.view.setLines(p.history[channelID], true)
+	p.view.setLines(p.history[channelID])
 	p.updateModeBar()
 }
 
@@ -365,7 +352,7 @@ func (p *chatPane) forget(channelID string) {
 
 	if p.displayedChannelID == channelID {
 		p.displayedChannelID = ""
-		p.view.setLines(nil, true) // true тут значения не имеет (nil-история и так пуста), но для единообразия с showChannel
+		p.view.setLines(nil)
 		p.updateModeBar()
 	}
 }
@@ -416,35 +403,13 @@ func (p *chatPane) ensureBadgeCatalog(channel domain.Channel) {
 
 			return func() {
 				p.badgeURLs[channel.ID] = catalog
-
-				// Сообщения могли прийти и уже отрисоваться раньше, чем
-				// подтянулся каталог этого канала — без пересчёта их
-				// бейджи так и остались бы пустыми местами до следующего
-				// переключения на этот чат. Если он показан прямо
-				// сейчас — пересчитываем; неактивные каналы просто
-				// досчитаются сами в showChannel/setLines при следующем
-				// выборе.
+				// Сообщения могли отрисоваться раньше каталога — место под
+				// бейджи уже есть, достаточно перерисовать.
 				if p.displayedChannelID == channel.ID {
-					p.recomputeDisplayedChannel()
+					p.view.refresh()
 				}
 			}, nil
 		})
-}
-
-// recomputeDisplayedChannel пересчитывает раскладку показанного сейчас
-// канала без прыжка скролла вниз — false у chatView.setLines. Общий
-// хвост у ensureBadgeCatalog/ensureBadgeIcon: оба догружают что-то
-// асинхронно уже после того, как соответствующие строки могли успеть
-// отрисоваться без этого (бейдж/иконка — пустым местом до следующего
-// сообщения). Именно false и есть причина, по которой у setLines
-// вообще появился этот параметр: иконки бейджей догружаются часто, и
-// раньше каждая такая догрузка выдёргивала бы читающего историю
-// пользователя вниз.
-func (p *chatPane) recomputeDisplayedChannel() {
-	if p.displayedChannelID == "" {
-		return
-	}
-	p.view.setLines(p.history[p.displayedChannelID], false)
 }
 
 // watchMessages читает сообщения одного канала на всё время его жизни
@@ -485,19 +450,19 @@ func (p *chatPane) watchMessages(channelID string, gen uint64, service *app.Chat
 				messages = nil
 				continue
 			}
-			p.appendMessage(channelID, msg)
+			p.appendMessage(channelID, gen, msg)
 		case del, ok := <-deletions:
 			if !ok {
 				deletions = nil
 				continue
 			}
-			p.deleteMessage(channelID, del.MessageID)
+			p.deleteMessage(channelID, gen, del.MessageID)
 		case m, ok := <-modes:
 			if !ok {
 				modes = nil
 				continue
 			}
-			p.applyModes(channelID, m)
+			p.applyModes(channelID, gen, m)
 		}
 	}
 
@@ -514,13 +479,21 @@ func (p *chatPane) watchMessages(channelID string, gen uint64, service *app.Chat
 	})
 }
 
+// current — читатель с поколением gen всё ещё актуален для канала. После
+// forget (или закрытия и повторного открытия канала) события, накопившиеся
+// в очереди Synchronize от прежнего читателя, отбрасываются: иначе они
+// заново создали бы history/chatters/modes удалённого канала.
+func (p *chatPane) current(channelID string, gen uint64) bool {
+	return !p.closed && p.watching[channelID] == gen
+}
+
 // applyModes запоминает новые режимы чата канала и, если этот канал
 // сейчас показан, обновляет полосу над полем ввода. Вызывается из
 // горутины-читателя, поэтому всё — через Synchronize.
-func (p *chatPane) applyModes(channelID string, m domain.ChatModes) {
+func (p *chatPane) applyModes(channelID string, gen uint64, m domain.ChatModes) {
 	p.window.Synchronize(func() {
-		if _, open := p.watching[channelID]; !open {
-			return // канал успели закрыть — запись в modes осталась бы навсегда
+		if !p.current(channelID, gen) {
+			return
 		}
 		p.modes[channelID] = m
 		if p.displayedChannelID == channelID {
@@ -537,7 +510,7 @@ func (p *chatPane) updateModeBar() {
 		p.modeBar.SetVisible(false)
 		return
 	}
-	p.modeLabel.SetText(strings.Join(labels, " · "))
+	p.modeLabel.SetText(labelText(strings.Join(labels, " · ")))
 	p.modeBar.SetVisible(true)
 }
 
@@ -547,37 +520,28 @@ func (p *chatPane) updateModeBar() {
 // Тихо ничего не делает, если сообщение не нашлось — например, его уже
 // успели обрезать из истории (historyTrimBatch, см. appendMessage) —
 // это не ошибка, просто нечего красить.
-func (p *chatPane) deleteMessage(channelID, messageID string) {
+func (p *chatPane) deleteMessage(channelID string, gen uint64, messageID string) {
 	p.window.Synchronize(func() {
-		lines, ok := p.history[channelID]
-		if !ok {
+		if !p.current(channelID, gen) {
 			return
 		}
-
-		found := false
+		lines := p.history[channelID]
 		for i := range lines {
 			if lines[i].MessageID == messageID {
 				lines[i].Deleted = true
-				found = true
-				break
+				if p.displayedChannelID == channelID {
+					p.view.markDeleted(messageID)
+				}
+				return
 			}
 		}
-		if !found || p.displayedChannelID != channelID {
-			return
-		}
-
-		// false — не прыгать в низ: удалённое сообщение может быть
-		// где угодно в истории, а не обязательно в самом конце (см.
-		// chatView.setLines).
-		p.view.setLines(lines, false)
 	})
 }
 
 // appendMessage копит сообщение в истории канала (обрезая её раз в
 // historyTrimBatch сообщений — см. константы) и, если этот канал
-// сейчас показан, отражает изменение в chatView: при обрезке —
-// пересчёт раскладки целиком (setLines), иначе — обычное appendLine.
-func (p *chatPane) appendMessage(channelID string, msg domain.ChatMessage) {
+// сейчас показан, отражает изменение в chatView.
+func (p *chatPane) appendMessage(channelID string, gen uint64, msg domain.ChatMessage) {
 	// isMentioned — от ОРИГИНАЛЬНОГО текста, до обрезки ведущего
 	// "@Автор" ниже: если сообщение отвечает именно viewer'у, этот же
 	// "@viewer" в начале — самое настоящее упоминание, и оно не должно
@@ -589,6 +553,7 @@ func (p *chatPane) appendMessage(channelID string, msg domain.ChatMessage) {
 
 	line := chatLine{
 		Time:          msg.SentAt,
+		TimeText:      formatTimestamp(msg.SentAt),
 		Author:        msg.Author.DisplayName,
 		AuthorID:      msg.Author.ID,
 		AuthorLogin:   msg.Author.Login,
@@ -603,19 +568,18 @@ func (p *chatPane) appendMessage(channelID string, msg domain.ChatMessage) {
 	}
 
 	p.window.Synchronize(func() {
-		// trackChatter — здесь, а не раньше, до Synchronize: watchMessages
-		// вызывает appendMessage из фоновой горутины чтения, а chatters —
-		// обычная map без своей блокировки, как и все остальные поля
-		// chatPane (история, кэш бейджей и т.п.) — вся мутация состояния
-		// нарочно стянута в UI-поток через Synchronize, а не разбросана
-		// по горутинам разных каналов вперемешку.
+		if !p.current(channelID, gen) {
+			return
+		}
+		// Всё состояние chatPane (история, chatters, кэши) меняется только
+		// в UI-потоке.
 		p.trackChatter(channelID, msg.Author)
 
 		lines := append(p.history[channelID], line)
-		trimmed := false
+		removed := 0
 		if len(lines) > maxHistoryLines+historyTrimBatch {
-			lines = lines[len(lines)-maxHistoryLines:]
-			trimmed = true
+			removed = len(lines) - maxHistoryLines
+			lines = lines[removed:]
 		}
 		p.history[channelID] = lines
 
@@ -623,13 +587,8 @@ func (p *chatPane) appendMessage(channelID string, msg domain.ChatMessage) {
 			return
 		}
 
-		if trimmed {
-			// false — обрезка истории не повод прыгать в низ, если
-			// пользователь читает её выше (см. chatView.setLines).
-			p.view.setLines(lines, false)
-		} else {
-			p.view.appendLine(line)
-		}
+		p.view.trimFront(removed)
+		p.view.appendLine(line)
 	})
 }
 
@@ -651,36 +610,62 @@ func (p *chatPane) trackChatter(channelID string, author domain.User) {
 	authors.Add(author)
 }
 
-// resolveBadge — коллбэк для chatView.paint: отдаёт уже скачанную
-// иконку бейджа, если она есть. Должен быть дешёвым и никогда не
-// блокировать (сама загрузка при необходимости уходит в фоновую
-// горутину, см. ensureBadgeIcon) — вызывается прямо из отрисовки.
-func (p *chatPane) resolveBadge(badge domain.Badge) *walk.Bitmap {
+// badgeIcon — иконка бейджа в двух размерах: chat уменьшена до размера
+// строки чата один раз при загрузке (без растяжения при каждой
+// отрисовке), full — родной размер для окна профиля.
+type badgeIcon struct {
+	chat, full *walk.Bitmap
+}
+
+// resolveChatBadge — коллбэк chatView.paint: иконка для чата, если уже
+// загружена. Сеть не трогает: недостающие иконки копятся и грузятся после
+// отрисовки (см. requestBadgeIcons).
+func (p *chatPane) resolveChatBadge(badge domain.Badge) *walk.Bitmap {
 	imageURL := p.badgeImageURL(badge)
 	if imageURL == "" {
 		return nil
 	}
-
 	if icon, ok := p.badgeIcons[imageURL]; ok {
-		return icon
+		return icon.chat
 	}
-
-	p.ensureBadgeIcon(imageURL)
+	p.requestBadgeIcons(imageURL)
 	return nil
 }
 
-// badgeImageURL ищет URL картинки бейджа: сперва в каталоге ТЕКУЩЕГО
-// показанного канала (кастомные уровни подписки и бейджи за биты — у
-// каждого канала свои), и только если там пусто — в глобальном
-// каталоге (модератор, Prime, турбо и т.п. — один на все каналы). Тот
-// же порядок приоритета, что и в вебе Twitch: свой канал важнее общего
-// набора для одинаковых имён бейджей.
-//
-// Каталог канала берём для p.displayedChannelID, а не для канала
-// конкретной строки: chatView в любой момент показывает историю только
-// ОДНОГО канала (см. showChannel/forget) — то же самое, что уже
-// показано, дополнительно протаскивать channelID через
-// chatLine/chatView ради этого не нужно.
+// resolveFullBadge — иконка в родном размере для окна профиля.
+func (p *chatPane) resolveFullBadge(badge domain.Badge) *walk.Bitmap {
+	if icon, ok := p.badgeIcons[p.badgeImageURL(badge)]; ok {
+		return icon.full
+	}
+	return nil
+}
+
+// requestBadgeIcons запоминает недостающую иконку и один раз ставит в
+// очередь UI-потока запуск загрузок — он выполнится уже после текущей
+// отрисовки.
+func (p *chatPane) requestBadgeIcons(imageURL string) {
+	if p.window == nil || p.badgeWanted[imageURL] {
+		return
+	}
+	p.badgeWanted[imageURL] = true
+	if p.badgeFetchScheduled {
+		return
+	}
+	p.badgeFetchScheduled = true
+	p.window.Synchronize(func() {
+		p.badgeFetchScheduled = false
+		wanted := p.badgeWanted
+		p.badgeWanted = make(map[string]bool)
+		for url := range wanted {
+			p.ensureBadgeIcon(url)
+		}
+	})
+}
+
+// badgeImageURL ищет URL картинки бейджа: сперва в каталоге показанного
+// канала (кастомные уровни подписки, биты), затем в глобальном (модератор,
+// Prime и т.п.) — тот же приоритет, что и в вебе Twitch. Каталог берётся
+// для displayedChannelID: chatView показывает историю одного канала.
 func (p *chatPane) badgeImageURL(badge domain.Badge) string {
 	if catalog, ok := p.badgeURLs[p.displayedChannelID]; ok {
 		if url, ok := catalog[badge]; ok && url != "" {
@@ -693,41 +678,48 @@ func (p *chatPane) badgeImageURL(badge domain.Badge) string {
 	return ""
 }
 
-// ensureBadgeIcon запускает загрузку иконки бейджа по URL, если она ещё
-// ensureBadgeIcon запускает загрузку иконки бейджа по URL, если она ещё
-// не скачана и прямо сейчас не грузится — тот же приём, что
-// sidebar.ensureAvatar. Кэш общий на все каналы (см. badgeIcons) —
-// одна и та же глобальная иконка не тянется по новой для каждого
-// открытого чата.
+// ensureBadgeIcon загружает иконку бейджа по URL, если её ещё нет, она не
+// грузится прямо сейчас и не провалилась недавно. Кэш общий на все
+// каналы.
 func (p *chatPane) ensureBadgeIcon(imageURL string) {
-	if p.fetchIcon == nil {
+	if p.fetchIcon == nil || p.closed {
+		return
+	}
+	if _, ok := p.badgeIcons[imageURL]; ok {
+		return
+	}
+	if f, failed := p.badgeFailures[imageURL]; failed && time.Now().Before(f.retryAt) {
 		return
 	}
 
+	chatPx := chatBadgePx()
 	fetchOnce(p.window, p.badgeIconsInFlight, imageURL, "иконка бейджа:",
 		func() (apply func(), err error) {
 			img, err := p.fetchIcon(imageURL)
 			if err != nil {
+				p.window.Synchronize(func() {
+					p.badgeFailures[imageURL] = nextFailure(p.badgeFailures[imageURL], time.Now())
+				})
 				return nil, err
 			}
+			small := domain.ResizeNearest(img, chatPx)
 
-			// walk.NewBitmapFromImage — GDI-вызов: как и в оригинале до
-			// рефакторинга, оставляем его внутри apply (UI-поток), а не
-			// здесь, в фоновой горутине.
+			// walk.NewBitmapFromImage — GDI, поэтому в UI-потоке.
 			return func() {
-				icon, err := walk.NewBitmapFromImage(img)
+				full, err := walk.NewBitmapFromImage(img)
 				if err != nil {
 					log.Println("иконка бейджа:", err)
 					return
 				}
-				p.badgeIcons[imageURL] = icon
-
-				// Строка, из-за которой запустилась эта загрузка, уже
-				// могла отрисоваться без иконки (resolveBadge вернул nil
-				// выше) — пересчитываем показанный сейчас канал, чтобы
-				// бейдж не провисел пустым местом до следующего
-				// сообщения (см. recomputeDisplayedChannel).
-				p.recomputeDisplayedChannel()
+				chat, err := walk.NewBitmapFromImage(small)
+				if err != nil {
+					log.Println("иконка бейджа:", err)
+					full.Dispose()
+					return
+				}
+				delete(p.badgeFailures, imageURL)
+				p.badgeIcons[imageURL] = badgeIcon{chat: chat, full: full}
+				p.view.refresh()
 			}, nil
 		})
 }
@@ -739,7 +731,7 @@ func (p *chatPane) startReply(line chatLine) {
 	l := line
 	p.replyTo = &l
 
-	p.replyLabel.SetText(fmt.Sprintf("Ответ %s: %s", line.Author, domain.TruncateRunes(line.Text, 60)))
+	p.replyLabel.SetText(labelText(fmt.Sprintf("Ответ %s: %s", line.Author, domain.TruncateRunes(line.Text, 60))))
 	p.replyBanner.SetVisible(true)
 	p.input.SetFocus()
 }
@@ -988,10 +980,7 @@ func (p *chatPane) sendCurrentInput() {
 
 			p.input.SetText(text)
 			// SetTextSelection ждёт позицию в UTF-16 code units, а не в
-			// рунах (см. domain.RuneIndexFromUTF16 в onInputTextChanged/
-			// commitMention чуть выше) — тут это раньше пряталось за
-			// тем, что для BMP-символов разницы нет, но с эмодзи в тексте
-			// каретка встала бы не в конец, а куда-то раньше.
+			// рунах: с эмодзи в тексте они различаются.
 			end := domain.UTF16IndexFromRune(text, len([]rune(text)))
 			p.input.SetTextSelection(end, end)
 

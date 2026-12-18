@@ -93,17 +93,11 @@ func buildChatPage(m *MainWindow) pageFactory {
 						declarative.CustomWidget{
 							AssignTo: &m.chatPane.chatWidget,
 							Paint:    m.chatPane.view.paint,
-							// PaintBuffered — paint() рисует не прямо в
-							// экранный HDC, а в offscreen-битмап, и walk
-							// сам одним BitBlt переносит готовый кадр на
-							// экран (см. bufferedPaint в vendor lxn/walk,
-							// customwidget.go). Без этого на каждое новое
-							// сообщение/скролл экран успевал показать
-							// кадр с уже стёртым, но ещё не дорисованным
-							// текстом — источник мерцания истории,
-							// отдельный от WM_ERASEBKGND (тот подавлен
-							// ниже, в subclassWndProc, и решает другую
-							// половину той же проблемы).
+							// PaintBuffered — paint() рисует в
+							// offscreen-битмап, walk переносит кадр на
+							// экран одним BitBlt и сам гасит
+							// WM_ERASEBKGND: без этого на каждое
+							// сообщение было видно мерцание.
 							PaintMode: declarative.PaintBuffered,
 							// WS_VSCROLL — declarative.CustomWidget не
 							// даёт декларативного способа добавить
@@ -170,24 +164,12 @@ func buildChatPage(m *MainWindow) pageFactory {
 			return nil, err
 		}
 
-		// Список каналов слева обрамлён чёрной WS_BORDER рамкой, которую
-		// declarative.TableView не даёт отключить декларативно, а вместо
-		// неё нужна нативная утопленная 3D-окантовка — см.
-		// nativeClientEdge в sidebar.go. Раньше вызывалось сразу после
-		// Create() в build() — теперь на том же месте по смыслу: сразу
-		// после того, как у TableView появился настоящий hwnd.
+		// Всё ниже требует уже созданных hwnd: нативная рамка списка
+		// каналов (см. nativeClientEdge), сабкласс и ресурсы чата (см.
+		// chatView.attach), попап "@" с owner'ом — главным окном (см.
+		// popup_mention.go).
 		nativeClientEdge(m.sidebar.view)
-
-		// Сабклассинг ради WM_VSCROLL (см. chatview.go) — по той же
-		// причине можно делать только теперь, а не в New(): раньше
-		// CustomWidget существовал сразу при создании окна, теперь —
-		// только с этого момента.
 		m.chatPane.view.attach(m.chatPane.chatWidget)
-
-		// Попап автодополнения "@..." (см. mentionpopup.go) создаётся
-		// как отдельное WS_POPUP-окно с owner'ом — главным окном; раньше
-		// этого места m.window.Handle() ещё не был доступен изнутри
-		// New() (см. mainwindow.go).
 		m.chatPane.attachMentionPopup(m.window.Handle())
 
 		return root, nil

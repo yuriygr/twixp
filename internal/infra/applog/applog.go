@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 const (
@@ -20,6 +21,26 @@ const (
 	// считается единицами гигабайт, и при повторяющейся ошибке (обрыв сети,
 	// отозванный токен) пишет заметно быстрее обычного.
 	maxLogBytes = 1 << 20
+
+	// overflowFactor — во сколько раз файл может перерасти лимит, пока
+	// сменить его не получается (файл держит антивирус или другая
+	// программа). Дальше записи отбрасываются — с одной пометкой об этом,
+	// — пока ротация не удастся.
+	overflowFactor = 4
+
+	// rotateRetry — через сколько повторять неудавшуюся ротацию. Не на
+	// каждой записи: каждая попытка — это закрыть, переименовать и снова
+	// открыть файл, а записей в журнал при сбоях бывает много.
+	rotateRetry = time.Minute
+
+	overflowNote = "журнал: файл не удаётся сменить, записи отбрасываются до следующей успешной смены\n"
+)
+
+// rename/now — переменные ради тестов (имитация занятого файла и хода
+// времени).
+var (
+	rename = os.Rename
+	now    = time.Now
 )
 
 // Open направляет стандартный log в файл twixp.log в каталоге dir
@@ -46,6 +67,14 @@ type rotatingFile struct {
 	max  int64
 	f    *os.File
 	size int64
+
+	// retryAt — раньше этого момента не пытаться снова сменить или
+	// переоткрыть файл после неудачи (нулевое — можно сразу).
+	retryAt time.Time
+	// overflowed — пометка о переполнении уже записана, записи
+	// отбрасываются.
+	overflowed bool
+	closed     bool
 }
 
 // newRotatingFile открывает (дописывая в конец) файл журнала в dir. Если он
@@ -62,8 +91,8 @@ func newRotatingFile(dir string, max int64) *rotatingFile {
 	}
 
 	if w.size >= w.max {
-		if err := w.rotate(); err != nil {
-			w.f.Close()
+		w.tryRotate()
+		if w.f == nil {
 			return nil
 		}
 	}
@@ -85,25 +114,30 @@ func (w *rotatingFile) open() error {
 	return nil
 }
 
-// rotate закрывает текущий файл, делает его twixp.log.old (заменяя
-// прежний) и открывает пустой. Вызывать под w.mu (или до публикации w).
-func (w *rotatingFile) rotate() error {
+// tryRotate закрывает текущий файл, делает его twixp.log.old (заменяя
+// прежний) и открывает пустой. Если переименовать не вышло (файл занят
+// другой программой, скажем антивирусом), продолжаем писать в тот же
+// файл, а следующая попытка — не раньше чем через rotateRetry. Прежний
+// .old при неудаче остаётся нетронутым: Rename замещает его только
+// вместе с успешной сменой (os.Rename и на Windows, и на остальных
+// системах заменяет существующий файл). Вызывать под w.mu (или до
+// публикации w).
+func (w *rotatingFile) tryRotate() {
 	if w.f != nil {
+		// На Windows открытый файл не переименовать — закрываем.
 		w.f.Close()
 		w.f = nil
 	}
 
-	// Remove перед Rename: так не зависим от того, замещает ли Rename
-	// существующий файл на конкретной файловой системе.
-	old := w.path + ".old"
-	os.Remove(old)
-	if err := os.Rename(w.path, old); err != nil {
-		// Не получилось переименовать (файл занят другой программой,
-		// скажем антивирусом) — хуже, чем ничего, не делаем: продолжим
-		// писать в тот же файл, а на следующей записи попробуем снова.
-		return w.open()
+	renameErr := rename(w.path, w.path+".old")
+	openErr := w.open()
+
+	if renameErr != nil || openErr != nil {
+		w.retryAt = now().Add(rotateRetry)
+		return
 	}
-	return w.open()
+	w.retryAt = time.Time{}
+	w.overflowed = false
 }
 
 // Write реализует io.Writer. Ошибки журнала не должны ронять
@@ -114,14 +148,38 @@ func (w *rotatingFile) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if w.f == nil {
+	if w.closed {
 		return len(p), nil
 	}
 
-	if w.size+int64(len(p)) > w.max {
-		if err := w.rotate(); err != nil || w.f == nil {
+	due := !now().Before(w.retryAt)
+
+	if w.f == nil {
+		// Файл потерян после неудачной ротации — переоткрываем не чаще
+		// той же паузы.
+		if !due {
 			return len(p), nil
 		}
+		if err := w.open(); err != nil {
+			w.retryAt = now().Add(rotateRetry)
+			return len(p), nil
+		}
+	}
+
+	if w.size+int64(len(p)) > w.max && due {
+		w.tryRotate()
+		if w.f == nil {
+			return len(p), nil
+		}
+	}
+
+	if w.size+int64(len(p)) > w.max*overflowFactor {
+		if !w.overflowed {
+			w.overflowed = true
+			n, _ := w.f.WriteString(overflowNote)
+			w.size += int64(n)
+		}
+		return len(p), nil
 	}
 
 	n, err := w.f.Write(p)
@@ -137,6 +195,7 @@ func (w *rotatingFile) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	w.closed = true
 	if w.f == nil {
 		return nil
 	}

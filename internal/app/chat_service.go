@@ -16,17 +16,13 @@ type ChatService struct {
 	reader ChatReader
 	sender ChatSender
 
-	// mu защищает channel — единственное изменяемое после создания
-	// поле. На практике и Connect (через ChatWorkspace.Add), и Send
-	// (из UI-потока) сейчас вызываются с одной и той же горутины, так
-	// что гонки не бывает, но ChatService — публичный API app-слоя, и
-	// полагаться на то, что этот порядок вызовов никогда не изменится
-	// (например, если Connect однажды начнут звать из фоновой
-	// горутины при переподключении) — не тот инвариант, который стоит
-	// держать в уме молча.
-	mu        sync.Mutex
-	channel   domain.Channel
-	connected bool
+	// mu защищает channel/connected/connecting. Сам сетевой вызов
+	// reader.Connect идёт вне mu: иначе Send из UI-потока ждал бы, пока
+	// идёт подключение (секунды, а без сети — до таймаута).
+	mu         sync.Mutex
+	channel    domain.Channel
+	connected  bool
+	connecting bool
 }
 
 // NewChatService связывает ChatService с конкретной парой reader/sender.
@@ -38,25 +34,40 @@ func NewChatService(reader ChatReader, sender ChatSender) *ChatService {
 // затем его сохраняет.
 //
 // Не идемпотентен НАМЕРЕННО — повторный вызов (в том числе с другим
-// каналом) возвращает ошибку, а не тихо переподключается или молча
-// открывает второе соединение поверх первого: ChatWorkspace создаёт
-// ровно один ChatService на канал и вызывает Connect ровно один раз
-// (см. ChatWorkspace.Add), так что повторный вызов — всегда признак
-// ошибки в вызывающем коде, а не законный сценарий "переподключиться к
-// другому каналу", который стоило бы поддерживать молча.
+// каналом или параллельный первому) возвращает ошибку, а не тихо
+// переподключается или молча открывает второе соединение поверх
+// первого: ChatWorkspace создаёт ровно один ChatService на канал и
+// вызывает Connect ровно один раз, так что повторный вызов — всегда
+// признак ошибки в вызывающем коде.
+//
+// Ошибка reader.Connect оборачивается с сохранением признака временного
+// сбоя (Temporary() bool, см. isTemporary): по нему ChatWorkspace и
+// ChatSupervisor решают, повторять ли попытку.
 func (s *ChatService) Connect(channel domain.Channel) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.connected {
-		return fmt.Errorf("chat service is already connected to channel %s", s.channel.Name)
+	if s.connected || s.connecting {
+		name := s.channel.Name
+		s.mu.Unlock()
+		return fmt.Errorf("chat service is already connected to channel %s", name)
 	}
-
-	if err := s.reader.Connect(channel); err != nil {
-		return fmt.Errorf("connect chat reader: %v", err)
-	}
+	s.connecting = true
 	s.channel = channel
-	s.connected = true
+	s.mu.Unlock()
+
+	err := s.reader.Connect(channel)
+
+	s.mu.Lock()
+	s.connecting = false
+	if err == nil {
+		s.connected = true
+	} else {
+		s.channel = domain.Channel{}
+	}
+	s.mu.Unlock()
+
+	if err != nil {
+		return wrapError(err, "connect chat reader")
+	}
 	return nil
 }
 

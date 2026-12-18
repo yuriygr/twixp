@@ -37,9 +37,6 @@ func TestChatModesLabels(t *testing.T) {
 			if !reflect.DeepEqual(got, c.want) {
 				t.Fatalf("Labels() = %q, ожидали %q", got, c.want)
 			}
-			if c.in.Any() != (len(c.want) > 0) {
-				t.Fatalf("Any() = %v при %d подписях", c.in.Any(), len(c.want))
-			}
 		})
 	}
 }

@@ -22,11 +22,6 @@ type ChatModes struct {
 	UniqueOnly bool // повторять одно и то же сообщение нельзя
 }
 
-// Any сообщает, есть ли хоть одно ограничение.
-func (m ChatModes) Any() bool {
-	return m.EmoteOnly || m.SubscribersOnly || m.FollowersOnly || m.SlowMode || m.UniqueOnly
-}
-
 // Labels возвращает короткие подписи активных ограничений в
 // фиксированном порядке (пустой список, если чат свободный) — для
 // плашек над полем ввода.

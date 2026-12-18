@@ -47,3 +47,15 @@ func TestResizeNearest(t *testing.T) {
 		}
 	})
 }
+
+func TestResizeNearestDegenerate(t *testing.T) {
+	src := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	for _, size := range []int{0, -5} {
+		if b := ResizeNearest(src, size).Bounds(); !b.Empty() || b.Dx() < 0 || b.Dy() < 0 {
+			t.Errorf("size=%d: bounds %v, ожидали пустые", size, b)
+		}
+	}
+	if b := ResizeNearest(image.NewRGBA(image.Rectangle{}), 4).Bounds(); !b.Empty() {
+		t.Errorf("пустой источник: bounds %v, ожидали пустые", b)
+	}
+}
